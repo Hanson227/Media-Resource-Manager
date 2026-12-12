@@ -275,17 +275,11 @@ def list_dedup_groups(
 
 
 def _cover_file_ids(session, unit_ids: list[int]) -> dict[int, int]:
-    """取每个分组单元的首个文件 ID 作封面（单次聚合查询，避免 N+1）。"""
+    """取每个分组单元的封面文件 ID（与 /api/units 共用人脸优先策略，避免 N+1）。"""
     if not unit_ids:
         return {}
-    from app.db.models import MediaFile
-    rows = (
-        session.query(MediaFile.resource_unit_id, func.min(MediaFile.id))
-        .filter(MediaFile.resource_unit_id.in_(unit_ids))
-        .group_by(MediaFile.resource_unit_id)
-        .all()
-    )
-    return {int(uid): int(fid) for uid, fid in rows}
+    covers = q.get_unit_cover_files(session, unit_ids)
+    return {uid: fid for uid, (fid, _) in covers.items()}
 
 
 @router.get("/counts")

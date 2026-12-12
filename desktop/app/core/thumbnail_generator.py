@@ -117,34 +117,51 @@ class ThumbnailGenerator:
         """
         return self.get_thumbnail_path(file_id, cache_dir).is_file()
 
+    @staticmethod
+    def _normalize_preferred_ms(preferred_ms: Optional[int]) -> Optional[int]:
+        """规范化视频人脸首选帧毫秒数，无效或负数返回 None。"""
+        if preferred_ms is None:
+            return None
+        try:
+            val = int(preferred_ms)
+        except (TypeError, ValueError):
+            return None
+        return val if val >= 0 else None
+
     def valid_cache_path(self, file_id: int, cache_dir: Path,
-                         source_path: Optional[Path]) -> Optional[Path]:
+                         source_path: Optional[Path],
+                         preferred_ms: Optional[int] = None) -> Optional[Path]:
         """返回可安全用于该源文件的缓存路径；缓存缺失/不属于该文件时返回 None。
 
         参数:
             file_id: 文件 ID（缓存文件名的一部分）。
             cache_dir: 缓存目录。
             source_path: 源文件路径；None 表示无法校验归属 → 一律视为未命中。
+            preferred_ms: 视频期望截取的人脸帧毫秒（None 表示不校验该字段）。
         """
         if source_path is None:
             return None
         path = self.get_thumbnail_path(file_id, cache_dir)
+        norm_pref = self._normalize_preferred_ms(preferred_ms)
         if path.is_file() and self.is_cache_valid(
             path, source_path,
             expected_max_size=self._max_size,
             expected_quality=self._quality,
+            expected_preferred_ms=norm_pref,
         ):
             return path
         return None
 
     def generate(self, source_path: Path, cache_dir: Path,
-                 file_id: Optional[int] = None) -> ThumbnailInfo:
+                 file_id: Optional[int] = None,
+                 preferred_ms: Optional[int] = None) -> ThumbnailInfo:
         """为单个文件生成缩略图。
 
         参数:
             source_path: 原始媒体文件路径。
             cache_dir: 缓存目录（通常为资源单元路径）。
             file_id: 文件 ID，用于缓存文件名（若不提供则从路径生成）。
+            preferred_ms: 视频优先截取的人脸帧时间位置（毫秒，仅对视频生效）。
 
         返回:
             ThumbnailInfo: 缩略图信息。
@@ -164,12 +181,17 @@ class ThumbnailGenerator:
         # 确保缓存目录存在
         cache_path.parent.mkdir(parents=True, exist_ok=True)
 
+        ext = source_path.suffix.lower()
+        is_video = is_video_extension(ext) and not is_raw_extension(ext) and not is_image_extension(ext)
+        video_pref_ms = self._normalize_preferred_ms(preferred_ms) if is_video else None
+
         with _gen_lock(file_id):
             # 检查缓存（同时校验源文件匹配）—— 锁内再查一次，避免并发重复生成
             if cache_path.is_file() and self.is_cache_valid(
                 cache_path, source_path,
                 expected_max_size=self._max_size,
                 expected_quality=self._quality,
+                expected_preferred_ms=video_pref_ms,
             ):
                 try:
                     with Image.open(cache_path) as im:
@@ -183,7 +205,6 @@ class ThumbnailGenerator:
                 except Exception:
                     pass  # 缓存损坏，重新生成
 
-            ext = source_path.suffix.lower()
             # 先写同目录临时文件，成功后再原子替换；中途失败不会留下半张图
             tmp_path = cache_path.with_name(cache_path.name + ".tmp")
             try:
@@ -196,8 +217,9 @@ class ThumbnailGenerator:
                     w, h = self._generate_image_thumb(source_path, tmp_path)
                     method = "pillow"
                 elif is_video_extension(ext):
-                    w, h = self._generate_video_thumb(source_path, tmp_path)
-                    method = "opencv_mid"
+                    w, h, method = self._generate_video_thumb(
+                        source_path, tmp_path, preferred_ms=video_pref_ms,
+                    )
                 else:
                     raise UnsupportedFormatError(str(source_path), "无法生成缩略图")
                 os.replace(tmp_path, cache_path)
@@ -214,6 +236,7 @@ class ThumbnailGenerator:
                     cache_path, source_path,
                     max_size=self._max_size,
                     quality=self._quality,
+                    preferred_ms=video_pref_ms,
                 )
             except Exception as e:
                 logger.warning(f"写入缩略图元数据失败: {cache_path} - {e}")
@@ -282,6 +305,7 @@ class ThumbnailGenerator:
         source_path: Path,
         expected_max_size: Optional[int] = None,
         expected_quality: Optional[int] = None,
+        expected_preferred_ms: Optional[int] = None,
     ) -> bool:
         """校验缓存是否**属于**该源文件且未过期（读 sidecar meta）。
 
@@ -293,8 +317,9 @@ class ThumbnailGenerator:
            区分"这是不是这个文件的图"，归属不符一律视为无效。
         2. **离线放行**：源不可达（盘未挂载、文件已删）时**跳过**新鲜度与生成
            参数校验 —— 否则离线媒体库会从"继续显示缓存缩略图"退化成"整页占位图"。
-        3. **在线新鲜度 + 生成参数**：源文件可 stat 时比对 mtime/size，以及
-           max_size/quality（改大缩略图尺寸或画质后自动按需重建）。
+        3. **在线新鲜度 + 生成参数**：源文件可 stat 时比对 mtime/size、
+           max_size/quality，以及有人脸时间戳视频的 preferred_ms（仅当已索引出
+           人脸时间戳时按需替换旧缓存）。
         """
         meta_path = ThumbnailGenerator._get_meta_path(thumbnail_path)
         if not meta_path.is_file():
@@ -316,6 +341,9 @@ class ThumbnailGenerator:
                 return False
             if expected_quality is not None and meta.get("quality") != expected_quality:
                 return False
+            norm_pref = ThumbnailGenerator._normalize_preferred_ms(expected_preferred_ms)
+            if norm_pref is not None and meta.get("preferred_ms") != norm_pref:
+                return False
             return True
         except Exception:
             return False
@@ -326,6 +354,7 @@ class ThumbnailGenerator:
         source_path: Path,
         max_size: Optional[int] = None,
         quality: Optional[int] = None,
+        preferred_ms: Optional[int] = None,
     ) -> None:
         """写入缓存元数据 sidecar，记录源文件路径、mtime、size 与生成参数。"""
         st = source_path.stat()
@@ -336,6 +365,9 @@ class ThumbnailGenerator:
             "max_size": max_size,
             "quality": quality,
         }
+        norm_pref = ThumbnailGenerator._normalize_preferred_ms(preferred_ms)
+        if norm_pref is not None:
+            meta["preferred_ms"] = norm_pref
         meta_path = ThumbnailGenerator._get_meta_path(thumbnail_path)
         # sidecar 也原子写：Web/GUI 读到半截 JSON 会判定缓存无效并触发重复生成
         tmp = meta_path.with_name(meta_path.name + ".tmp")
@@ -387,11 +419,16 @@ class ThumbnailGenerator:
         except Exception as e:
             raise ThumbnailGenerationError(str(source), str(e))
 
-    def _generate_video_thumb(self, source: Path, dest: Path) -> tuple[int, int]:
+    def _generate_video_thumb(
+        self,
+        source: Path,
+        dest: Path,
+        preferred_ms: Optional[int] = None,
+    ) -> tuple[int, int, str]:
         """生成视频缩略图（OpenCV）。
 
-        策略：尝试提取总时长的 30% 处帧（代表内容），
-        若失败则提取第 1 秒处帧。
+        策略：若传入有效的人脸帧时间戳 ``preferred_ms``，优先定位到该时间点截帧；
+        否则（或定位失败/黑帧）按 30% 时长 → 第 1 秒 → 首帧依次回退。
         """
         cv2 = self._cv
         if not cv2:
@@ -403,25 +440,34 @@ class ThumbnailGenerator:
             if not cap.isOpened():
                 raise ThumbnailGenerationError(str(source), "无法打开视频")
 
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            if fps <= 0:
-                fps = 30
+            ret, frame = False, None
+            method = "opencv_mid"
 
-            # 尝试 30% 位置
-            target_frame = int(total_frames * 0.3)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-            ret, frame = cap.read()
+            norm_pref = self._normalize_preferred_ms(preferred_ms)
+            if norm_pref is not None:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(norm_pref))
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.mean() >= 10:
+                    method = "opencv_face"
+                else:
+                    ret, frame = False, None
 
-            # 回退到第 1 秒
-            if not ret or frame is None or frame.mean() < 10:
-                cap.set(cv2.CAP_PROP_POS_MSEC, 1000)
+            if not ret or frame is None:
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                # 尝试 30% 位置
+                target_frame = int(total_frames * 0.3)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
                 ret, frame = cap.read()
 
-            # 再回退到首帧
-            if not ret or frame is None or frame.mean() < 10:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ret, frame = cap.read()
+                # 回退到第 1 秒
+                if not ret or frame is None or frame.mean() < 10:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, 1000)
+                    ret, frame = cap.read()
+
+                # 再回退到首帧
+                if not ret or frame is None or frame.mean() < 10:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = cap.read()
 
             if not ret or frame is None:
                 raise ThumbnailGenerationError(str(source), "无法读取任何帧")
@@ -437,7 +483,7 @@ class ThumbnailGenerator:
                 save_kwargs["quality"] = self._quality
                 save_kwargs["optimize"] = True
             pil_img.save(dest, format=pil_format, **save_kwargs)
-            return pil_img.size
+            return pil_img.size[0], pil_img.size[1], method
 
         except ThumbnailGenerationError:
             raise

@@ -9260,6 +9260,223 @@ def test_messages_delete_read_and_physical_dismiss():
             )
 
 
+def test_face_first_cover_and_video_thumbnail():
+    """测试 53: 文件夹封面与视频缩略图优先使用人脸索引，且支持按需自动更新旧缓存。"""
+    section("测试 53: 人脸优先封面与视频人脸帧缩略图")
+    import json
+    import shutil
+    import struct
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from app.api.server import create_app
+    from app.core.thumbnail_generator import ThumbnailGenerator
+    from app.db.models import DedupResult, FaceVector
+
+    tmp = Path(tempfile.mkdtemp(prefix="face_cover_"))
+    root_id = None
+    unit_ids = []
+    try:
+        u1_dir = tmp / "u_face_img"
+        u2_dir = tmp / "u_face_vid"
+        u3_dir = tmp / "u_no_face"
+        for d in (u1_dir, u2_dir, u3_dir):
+            d.mkdir(parents=True)
+
+        # 生成 3 张占位图 + 1 段 3 秒三色测试视频（0-1s 红 / 1-2s 绿 / 2-3s 蓝）
+        img_a = u1_dir / "01_scenery.jpg"
+        img_b = u1_dir / "02_small_face.jpg"
+        img_c = u1_dir / "03_big_face.jpg"
+        for p, col in ((img_a, (80, 80, 80)), (img_b, (180, 120, 100)), (img_c, (200, 160, 120))):
+            Image.new("RGB", (120, 120), col).save(p)
+
+        img_u2 = u2_dir / "01_noface.jpg"
+        Image.new("RGB", (120, 120), (100, 100, 100)).save(img_u2)
+        vid_u2 = u2_dir / "02_face.avi"
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        writer = cv2.VideoWriter(str(vid_u2), fourcc, 10.0, (160, 120))
+        check("FACE-VID-0: 测试视频 VideoWriter 打开成功", writer.isOpened())
+        # OpenCV BGR: 0-1s Red(0,0,220), 1-2s Green(0,220,0), 2-3s Blue(220,0,0)
+        for i in range(30):
+            if i < 10:
+                bgr = np.full((120, 160, 3), (0, 0, 220), dtype=np.uint8)
+            elif i < 20:
+                bgr = np.full((120, 160, 3), (0, 220, 0), dtype=np.uint8)
+            else:
+                bgr = np.full((120, 160, 3), (220, 0, 0), dtype=np.uint8)
+            writer.write(bgr)
+        writer.release()
+
+        img_u3_1 = u3_dir / "01_first.jpg"
+        img_u3_2 = u3_dir / "02_second.jpg"
+        Image.new("RGB", (100, 100), (50, 50, 50)).save(img_u3_1)
+        Image.new("RGB", (100, 100), (60, 60, 60)).save(img_u3_2)
+
+        dummy_vec = struct.pack("<128f", *([0.1] * 128))
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp))
+            root_id = root.id
+
+            u1 = q.create_unit(session, str(u1_dir), "u_face_img", root.id, file_count=3, total_size=300)
+            u2 = q.create_unit(session, str(u2_dir), "u_face_vid", root.id, file_count=2, total_size=200)
+            u3 = q.create_unit(session, str(u3_dir), "u_no_face", root.id, file_count=2, total_size=200)
+            unit_ids.extend([u1.id, u2.id, u3.id])
+
+            f_u1_scenery = q.insert_media_file(
+                session, path=str(img_a), filename=img_a.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u1.id,
+            )
+            f_u1_small = q.insert_media_file(
+                session, path=str(img_b), filename=img_b.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u1.id,
+            )
+            f_u1_big = q.insert_media_file(
+                session, path=str(img_c), filename=img_c.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u1.id,
+            )
+            f_u2_img = q.insert_media_file(
+                session, path=str(img_u2), filename=img_u2.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u2.id,
+            )
+            f_u2_vid = q.insert_media_file(
+                session, path=str(vid_u2), filename=vid_u2.name, extension=".avi",
+                media_type="video", size_bytes=vid_u2.stat().st_size, resource_unit_id=u2.id,
+            )
+            f_u3_1 = q.insert_media_file(
+                session, path=str(img_u3_1), filename=img_u3_1.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u3.id,
+            )
+            q.insert_media_file(
+                session, path=str(img_u3_2), filename=img_u3_2.name, extension=".jpg",
+                media_type="image", size_bytes=100, resource_unit_id=u3.id,
+            )
+
+            # 人脸索引：u1 small_face(30x30) vs big_face(90x90)；u2 视频多帧人脸（1500ms 40x40 vs 2500ms 100x100）
+            session.add_all([
+                FaceVector(file_id=f_u1_small.id, vector_data=dummy_vec, face_index=0, bbox_x=0, bbox_y=0, bbox_w=30, bbox_h=30),
+                FaceVector(file_id=f_u1_big.id, vector_data=dummy_vec, face_index=0, bbox_x=0, bbox_y=0, bbox_w=90, bbox_h=90),
+                FaceVector(file_id=f_u2_vid.id, vector_data=dummy_vec, face_index=0, bbox_x=0, bbox_y=0, bbox_w=120, bbox_h=120, source_ms=None),
+                FaceVector(file_id=f_u2_vid.id, vector_data=dummy_vec, face_index=1, bbox_x=0, bbox_y=0, bbox_w=40, bbox_h=40, source_ms=1500),
+                FaceVector(file_id=f_u2_vid.id, vector_data=dummy_vec, face_index=2, bbox_x=0, bbox_y=0, bbox_w=100, bbox_h=100, source_ms=2500),
+            ])
+            # 插入一条查重分组记录，确认 /api/dedup/groups 封面也一致
+            dr = DedupResult(
+                unit_a_id=min(u1.id, u2.id), unit_b_id=max(u1.id, u2.id),
+                match_types="phash", match_level="duplicate", evidence_kind="file",
+                similarity_score=0.99, match_count=1, total_files_a=3, total_files_b=2,
+                computed_version=99, is_resolved=False,
+            )
+            session.add(dr)
+            session.flush()
+
+            covers = q.get_unit_cover_files(session, [u1.id, u2.id, u3.id])
+            check("COVER-1: 单元1选中最大人脸图片而非首文件",
+                  covers.get(u1.id, (None,))[0] == f_u1_big.id)
+            check("COVER-2: 单元2仅有视频有人脸时选中该视频",
+                  covers.get(u2.id, (None,))[0] == f_u2_vid.id)
+            check("COVER-3: 单元3无人脸时回退首文件",
+                  covers.get(u3.id, (None,))[0] == f_u3_1.id)
+
+            ms_map = q.get_best_face_frame_ms_map(session, [f_u2_vid.id, f_u1_big.id])
+            check("FACE-MS-1: 视频取最大人脸框所在时间戳 2500ms（忽略 source_ms=None）",
+                  ms_map.get(f_u2_vid.id) == 2500 and f_u1_big.id not in ms_map)
+
+            # 手动封面依然覆盖人脸选择
+            u1.cover_path = str(img_a)
+            session.flush()
+            covers_manual = q.get_unit_cover_files(session, [u1.id])
+            check("COVER-4: 手动 cover_path 优先于自动人脸封面",
+                  covers_manual.get(u1.id, (None,))[0] == f_u1_scenery.id)
+            u1.cover_path = None
+
+        # HTTP 接口核验
+        cache_dir = tmp / "thumb_cache"
+        cfg = AppConfig(thumbnail_cache_dir=str(cache_dir), thumbnail_max_size=128, thumbnail_quality=85)
+        client = TestClient(create_app(cfg))
+        r_units = client.get("/api/units")
+        unit_items = {u["id"]: u for u in r_units.json().get("units", [])}
+        check("COVER-API-1: GET /api/units 返回人脸优先封面",
+              unit_items.get(u1.id, {}).get("cover_file_id") == f_u1_big.id
+              and unit_items.get(u2.id, {}).get("cover_file_id") == f_u2_vid.id)
+        r_single = client.get(f"/api/units/{u1.id}")
+        check("COVER-API-2: GET /api/units/{id} 返回人脸优先封面",
+              r_single.status_code == 200 and r_single.json().get("cover_file_id") == f_u1_big.id)
+        r_groups = client.get("/api/dedup/groups", params={"unresolved_only": True})
+        grp = next((g for g in r_groups.json().get("groups", []) if g["anchor_unit_id"] == min(u1.id, u2.id)), None)
+        expected_anchor_cover = f_u1_big.id if min(u1.id, u2.id) == u1.id else f_u2_vid.id
+        check("COVER-API-3: GET /api/dedup/groups 使用同一人脸优先封面",
+              grp is not None and grp.get("anchor_cover_file_id") == expected_anchor_cover)
+
+        # ThumbnailGenerator 视频人脸帧 + 按需自动更新旧缓存
+        gen = ThumbnailGenerator(max_size=128, format="jpg", quality=85)
+        info_mid = gen.generate(vid_u2, cache_dir, file_id=9991)
+        check("VID-THUMB-1: 无 preferred_ms 走默认 opencv_mid",
+              info_mid.generation_method == "opencv_mid")
+        info_mid_hit = gen.generate(vid_u2, cache_dir, file_id=9991)
+        check("VID-THUMB-2: 同策略再次请求直接命中缓存",
+              info_mid_hit.generation_method == "cache")
+
+        # 传入人脸帧 2500ms（蓝色帧）：应自动失效旧缓存并截出蓝色帧
+        info_face = gen.generate(vid_u2, cache_dir, file_id=9991, preferred_ms=2500)
+        check("VID-THUMB-3: 传入 preferred_ms 自动重截人脸帧 (opencv_face)",
+              info_face.generation_method == "opencv_face")
+        with Image.open(info_face.thumbnail_path) as im_face:
+            arr = np.array(im_face.convert("RGB"))
+            r_mean, g_mean, b_mean = arr[:, :, 0].mean(), arr[:, :, 1].mean(), arr[:, :, 2].mean()
+        check(f"VID-THUMB-4: 缩略图内容确实来自 2500ms 蓝色帧 (RGB={r_mean:.0f},{g_mean:.0f},{b_mean:.0f})",
+              b_mean > 150 and r_mean < 60 and g_mean < 60)
+
+        meta_data = json.loads(ThumbnailGenerator._get_meta_path(info_face.thumbnail_path).read_text(encoding="utf-8"))
+        check("VID-THUMB-5: .meta 写入 preferred_ms=2500", meta_data.get("preferred_ms") == 2500)
+        info_face_hit = gen.generate(vid_u2, cache_dir, file_id=9991, preferred_ms=2500)
+        check("VID-THUMB-6: 相同 preferred_ms 再次生成直接命中缓存",
+              info_face_hit.generation_method == "cache")
+
+        # 离线保护：即使预期 preferred_ms 改变，源不可达时仍沿用旧缓存
+        offline_ok = ThumbnailGenerator.is_cache_valid(
+            info_face.thumbnail_path,
+            tmp / "not_mounted_drive_video.avi",
+            expected_max_size=128,
+            expected_quality=85,
+            expected_preferred_ms=9999,
+        )
+        check("VID-THUMB-7: 未改写源路径不匹配的离线文件仍被归属拒绝", not offline_ok)
+        # 用未改名但已离线的新缓存检验离线放行
+        offline_src = tmp / "offline_vid.avi"
+        offline_cache = cache_dir / "offline_test_thumb.jpg"
+        shutil.copyfile(info_face.thumbnail_path, offline_cache)
+        ThumbnailGenerator._get_meta_path(offline_cache).write_text(
+            json.dumps({
+                "source_path": str(offline_src),
+                "source_mtime": 1.0,
+                "source_size": 100,
+                "max_size": 128,
+                "quality": 85,
+            }),
+            encoding="utf-8",
+        )
+        check("VID-THUMB-8: 源离线时即使传入 preferred_ms 仍放行沿用旧缓存",
+              ThumbnailGenerator.is_cache_valid(
+                  offline_cache, offline_src,
+                  expected_max_size=128, expected_quality=85, expected_preferred_ms=2500,
+              ))
+
+        # API /api/files/{video_id}/thumbnail 端到端使用 FaceVector.source_ms=2500
+        r_thumb = client.get(f"/api/files/{f_u2_vid.id}/thumbnail")
+        check("VID-THUMB-API-1: GET /api/files/{video_id}/thumbnail 返回 200",
+              r_thumb.status_code == 200 and len(r_thumb.content) > 100)
+        api_meta = ThumbnailGenerator._get_meta_path(gen.get_thumbnail_path(f_u2_vid.id, cache_dir))
+        check("VID-THUMB-API-2: API 生成的缓存 .meta 记录了 preferred_ms=2500",
+              api_meta.is_file() and json.loads(api_meta.read_text(encoding="utf-8")).get("preferred_ms") == 2500)
+    finally:
+        with DatabaseManager.session() as session:
+            for uid in unit_ids:
+                q.delete_resource_unit(session, uid)
+            if root_id is not None:
+                q.remove_library_root(session, root_id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9435,6 +9652,7 @@ def main():
         test_stream_range_cache_and_invalidation()
         test_watcher_ignores_pure_reads_and_batches_ui()
         test_messages_delete_read_and_physical_dismiss()
+        test_face_first_cover_and_video_thumbnail()
 
     finally:
         # 清理数据库连接

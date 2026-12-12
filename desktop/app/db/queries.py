@@ -21,7 +21,7 @@ from app.db.models import (
 )
 from app.utils.constants import (
     AUTO_EXCLUDE_REASONS, DEDUP_RESULT_VERSION, EvidenceKind, ExcludeReason,
-    MatchLevel, MatchType, MessageType, ResolutionStatus, UnitStatus,
+    MatchLevel, MatchType, MediaType, MessageType, ResolutionStatus, UnitStatus,
     WhitelistMatchType,
 )
 from app.services.file_ops import volume_available
@@ -1322,6 +1322,161 @@ def get_units_by_ids(session: Session, unit_ids: list[int]) -> list[ResourceUnit
     if not unit_ids:
         return []
     return session.query(ResourceUnit).filter(ResourceUnit.id.in_(unit_ids)).all()
+
+
+def _chunked(items: Sequence[int], size: int = 500):
+    """按固定块大小切分 ID 列表，避开 SQLite IN 参数数量上限。"""
+    step = max(1, int(size))
+    for i in range(0, len(items), step):
+        yield list(items[i:i + step])
+
+
+def get_unit_cover_files(session: Session, unit_ids: Sequence[int]) -> dict[int, tuple[int, str]]:
+    """批量选出每个资源单元的最佳封面文件 ``{unit_id: (file_id, path)}``。
+
+    优先级：
+    1. 手动设置且仍属于该单元的 ``cover_path``；
+    2. 已检测出人脸的文件（图片优先于视频，同类型按最大人脸框面积 ``bbox_w * bbox_h`` 降序，再按 ``file_id`` 升序）；
+    3. 没有任何人脸记录时回退到单元内最小的 ``MediaFile.id``。
+    """
+    unique_ids = list(dict.fromkeys(int(uid) for uid in unit_ids if uid is not None))
+    if not unique_ids:
+        return {}
+
+    result: dict[int, tuple[int, str]] = {}
+
+    # 1. 手动封面优先（按 unit_id + cover_path 精确匹配，避免不同单元同名路径串封面）
+    manual_by_unit: dict[int, str] = {}
+    for chunk in _chunked(unique_ids):
+        for uid, cpath in (
+            session.query(ResourceUnit.id, ResourceUnit.cover_path)
+            .filter(ResourceUnit.id.in_(chunk), ResourceUnit.cover_path.isnot(None))
+            .all()
+        ):
+            if cpath:
+                manual_by_unit[int(uid)] = cpath
+
+    if manual_by_unit:
+        manual_uids = list(manual_by_unit.keys())
+        manual_paths = list(dict.fromkeys(manual_by_unit.values()))
+        for chunk in _chunked(manual_uids):
+            rows = (
+                session.query(MediaFile.resource_unit_id, MediaFile.id, MediaFile.path)
+                .filter(
+                    MediaFile.resource_unit_id.in_(chunk),
+                    MediaFile.path.in_(manual_paths),
+                )
+                .all()
+            )
+            for uid, fid, path in rows:
+                uid_i = int(uid)
+                if manual_by_unit.get(uid_i) == path and uid_i not in result:
+                    result[uid_i] = (int(fid), path)
+
+    # 2. 有人脸的文件优先（图片 > 视频，人脸框面积大优先）
+    remaining_ids = [uid for uid in unique_ids if uid not in result]
+    if remaining_ids:
+        face_area = func.coalesce(FaceVector.bbox_w, 0) * func.coalesce(FaceVector.bbox_h, 0)
+        best_rank: dict[int, tuple[int, int, int]] = {}
+        best_file: dict[int, tuple[int, str]] = {}
+        for chunk in _chunked(remaining_ids):
+            rows = (
+                session.query(
+                    MediaFile.resource_unit_id,
+                    MediaFile.id,
+                    MediaFile.path,
+                    MediaFile.media_type,
+                    func.max(face_area).label("max_area"),
+                )
+                .join(FaceVector, FaceVector.file_id == MediaFile.id)
+                .filter(MediaFile.resource_unit_id.in_(chunk))
+                .group_by(
+                    MediaFile.resource_unit_id,
+                    MediaFile.id,
+                    MediaFile.path,
+                    MediaFile.media_type,
+                )
+                .all()
+            )
+            for uid, fid, path, media_type, max_area in rows:
+                uid_i = int(uid)
+                fid_i = int(fid)
+                rank = (
+                    0 if media_type == MediaType.IMAGE.value else 1,
+                    -int(max_area or 0),
+                    fid_i,
+                )
+                prev = best_rank.get(uid_i)
+                if prev is None or rank < prev:
+                    best_rank[uid_i] = rank
+                    best_file[uid_i] = (fid_i, path)
+        result.update(best_file)
+
+    # 3. 兜底：无人脸记录的单元回退到首个文件 ID
+    fallback_ids = [uid for uid in unique_ids if uid not in result]
+    if fallback_ids:
+        min_fids: list[int] = []
+        for chunk in _chunked(fallback_ids):
+            min_rows = (
+                session.query(MediaFile.resource_unit_id, func.min(MediaFile.id))
+                .filter(MediaFile.resource_unit_id.in_(chunk))
+                .group_by(MediaFile.resource_unit_id)
+                .all()
+            )
+            for _, fid in min_rows:
+                if fid is not None:
+                    min_fids.append(int(fid))
+        for fchunk in _chunked(min_fids):
+            for uid, fid, path in (
+                session.query(MediaFile.resource_unit_id, MediaFile.id, MediaFile.path)
+                .filter(MediaFile.id.in_(fchunk))
+                .all()
+            ):
+                result[int(uid)] = (int(fid), path)
+
+    return result
+
+
+def get_best_face_frame_ms_map(session: Session, file_ids: Sequence[int]) -> dict[int, int]:
+    """批量查询视频文件中检测到最大人脸的帧时间戳 ``{file_id: source_ms}``。
+
+    仅考虑 ``FaceVector.source_ms IS NOT NULL``（且 ``>= 0``）的记录；
+    同文件存在多个人脸时间戳时，按人脸框面积降序取最大人脸，同面积取较早时间戳。
+    """
+    unique_ids = list(dict.fromkeys(int(fid) for fid in file_ids if fid is not None))
+    if not unique_ids:
+        return {}
+
+    best_score: dict[int, tuple[int, int]] = {}
+    best_ms: dict[int, int] = {}
+    for chunk in _chunked(unique_ids):
+        rows = (
+            session.query(
+                FaceVector.file_id,
+                FaceVector.source_ms,
+                FaceVector.bbox_w,
+                FaceVector.bbox_h,
+            )
+            .filter(
+                FaceVector.file_id.in_(chunk),
+                FaceVector.source_ms.isnot(None),
+            )
+            .all()
+        )
+        for fid, source_ms, bw, bh in rows:
+            if source_ms is None:
+                continue
+            ms_i = int(source_ms)
+            if ms_i < 0:
+                continue
+            fid_i = int(fid)
+            area = int(bw or 0) * int(bh or 0)
+            score = (-area, ms_i)
+            prev = best_score.get(fid_i)
+            if prev is None or score < prev:
+                best_score[fid_i] = score
+                best_ms[fid_i] = ms_i
+    return best_ms
 
 
 def mark_dedup_results_stale_for_units(session: Session, unit_ids: Sequence[int],

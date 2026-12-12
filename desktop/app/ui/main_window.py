@@ -1969,28 +1969,26 @@ class MainWindow(QMainWindow):
         """显示文件夹卡片：将指定 unit_ids 的文件夹显示为缩略图卡片。"""
         try:
             with DatabaseManager.session() as session:
+                units_by_id = {u.id: u for u in q.get_units_by_ids(session, unit_ids)}
+                cover_map = q.get_unit_cover_files(session, list(units_by_id.keys()))
+                cover_fids = [fid for fid, _ in cover_map.values()]
+                face_ms_map = q.get_best_face_frame_ms_map(session, cover_fids) if cover_fids else {}
+
                 unit_data = []
                 total_files = 0
                 total_size = 0
                 for uid in unit_ids:
-                    u = q.get_unit_by_id(session, uid)
+                    u = units_by_id.get(uid)
                     if not u:
                         continue
-                    # 优先使用手动设置的封面
+                    # 封面选取：手动 cover_path > 有人脸优先 > 首个文件
                     preview_file_id = None
-                    if u.cover_path:
+                    preview_path = ""
+                    covered = cover_map.get(uid)
+                    if u.cover_path and (covered is None or covered[1] != u.cover_path):
                         preview_path = u.cover_path
-                        from app.db.models import MediaFile
-                        row = session.query(MediaFile.id).filter(
-                            MediaFile.resource_unit_id == uid,
-                            MediaFile.path == u.cover_path,
-                        ).first()
-                        if row:
-                            preview_file_id = row[0]
-                    else:
-                        files = q.get_files_by_unit(session, uid)
-                        preview_path = files[0].path if files else ""
-                        preview_file_id = files[0].id if files else None
+                    elif covered is not None:
+                        preview_file_id, preview_path = covered
                     unit_data.append({
                         "unit_id": u.id,
                         "name": u.name,
@@ -2000,6 +1998,9 @@ class MainWindow(QMainWindow):
                         "total_size": u.total_size or 0,
                         "preview_path": preview_path,
                         "preview_file_id": preview_file_id,
+                        "preview_preferred_ms": (
+                            face_ms_map.get(preview_file_id) if preview_file_id else None
+                        ),
                         "created_at": u.created_at.isoformat() if u.created_at else None,
                         "content_modified_at": (
                             u.content_modified_at.isoformat()

@@ -35,11 +35,13 @@ class ThumbLoadWorker(QThread):
 
     def __init__(self, files: list[dict], cache_dir: Path,
                  config: AppConfig, visible_range: tuple[int, int] = (0, 0),
+                 preferred_ms_map: Optional[dict[int, int]] = None,
                  parent=None) -> None:
         super().__init__(parent)
         self._files = files
         self._cache_dir = Path(cache_dir)
         self._visible_range = visible_range
+        self._preferred_ms_map = preferred_ms_map or {}
         self._generator = ThumbnailGenerator(
             max_size=config.thumbnail_max_size,
             format=config.thumbnail_format,
@@ -66,13 +68,18 @@ class ThumbLoadWorker(QThread):
             if not fpath.is_file():
                 continue
 
-            cache_file = self._generator.valid_cache_path(fid, self._cache_dir, fpath)
+            pref_ms = self._preferred_ms_map.get(fid) if fdict.get("media_type") == "video" else None
+            cache_file = self._generator.valid_cache_path(
+                fid, self._cache_dir, fpath, preferred_ms=pref_ms,
+            )
             if cache_file is not None:
                 self.thumb_ready.emit(fid, str(cache_file))
                 count += 1
             else:
                 try:
-                    thumb_info = self._generator.generate(fpath, self._cache_dir, file_id=fid)
+                    thumb_info = self._generator.generate(
+                        fpath, self._cache_dir, file_id=fid, preferred_ms=pref_ms,
+                    )
                     if thumb_info.thumbnail_path.exists():
                         self.thumb_ready.emit(fid, str(thumb_info.thumbnail_path))
                         count += 1
@@ -113,7 +120,10 @@ class FolderPreviewWorker(QThread):
                 continue
             try:
                 fid = d.get("preview_file_id")
-                info = self._gen.generate(src, self._cache_dir, file_id=fid)
+                info = self._gen.generate(
+                    src, self._cache_dir, file_id=fid,
+                    preferred_ms=d.get("preview_preferred_ms"),
+                )
                 if info.thumbnail_path.exists():
                     self.preview_ready.emit(row, str(info.thumbnail_path))
             except Exception:
@@ -465,8 +475,12 @@ class ThumbnailGridView(QListView):
                 files = q.get_files_by_unit(session, unit_id)
                 unit = q.get_unit_by_id(session, unit_id)
                 unit_path = unit.path if unit else ""
+                video_ids = [f.id for f in files if f.media_type == "video"]
+                preferred_ms_map = (
+                    q.get_best_face_frame_ms_map(session, video_ids) if video_ids else {}
+                )
             self._file_model.set_files(files)
-            self._start_thumb_worker(unit_path)
+            self._start_thumb_worker(unit_path, preferred_ms_map=preferred_ms_map)
             # 删除后刷新：恢复滚动位置
             if restore_scroll and self._saved_scroll > 0:
                 from PySide6.QtCore import QTimer
@@ -591,7 +605,11 @@ class ThumbnailGridView(QListView):
         last = bot_idx.row() if bot_idx.isValid() else n
         return (max(0, first), min(n, last))
 
-    def _start_thumb_worker(self, unit_path: str) -> None:
+    def _start_thumb_worker(
+        self,
+        unit_path: str,
+        preferred_ms_map: Optional[dict[int, int]] = None,
+    ) -> None:
         files = self._file_model.file_list
         if not files:
             return
@@ -599,7 +617,11 @@ class ThumbnailGridView(QListView):
         if not cache_dir:
             cache_dir = Path(unit_path) / ".thumbnails" if unit_path else Path(".thumbnails")
         visible_range = self._compute_visible_range()
-        self._thumb_worker = ThumbLoadWorker(files, cache_dir, self._config, visible_range=visible_range)
+        self._thumb_worker = ThumbLoadWorker(
+            files, cache_dir, self._config,
+            visible_range=visible_range,
+            preferred_ms_map=preferred_ms_map,
+        )
         self._thumb_worker.thumb_ready.connect(self._file_model.on_thumb_ready)
         self._thumb_worker.start()
 

@@ -7,7 +7,6 @@ import logging
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from sqlalchemy import func
 
 from app.api.schemas import (
     StatusResponse, UnitCoverRequest, UnitItem, UnitListResponse,
@@ -32,35 +31,8 @@ def list_units():
             units = q.get_all_active_units(session)
             unit_ids = [u.id for u in units]
 
-            # 每个单元的首文件 ID（单次聚合查询）
-            cover_rows = (
-                session.query(
-                    MediaFile.resource_unit_id,
-                    func.min(MediaFile.id).label("first_id"),
-                )
-                .filter(MediaFile.resource_unit_id.in_(unit_ids))
-                .group_by(MediaFile.resource_unit_id)
-                .all()
-            )
-            first_map = {row.resource_unit_id: row.first_id for row in cover_rows}
-
-            # 手动封面（cover_path）→ file_id：按「单元 + 路径」精确匹配，
-            # 不能只看 path（不同单元可能有同名字段），否则会串封面。
-            cover_file_map: dict[int, int] = {}
-            covers = [u for u in units if u.cover_path]
-            if covers:
-                cover_unit_ids = [u.id for u in covers]
-                cover_paths = [u.cover_path for u in covers]
-                cover_by_unit = {u.id: u.cover_path for u in covers}
-                rows = session.query(
-                    MediaFile.resource_unit_id, MediaFile.id, MediaFile.path,
-                ).filter(
-                    MediaFile.resource_unit_id.in_(cover_unit_ids),
-                    MediaFile.path.in_(cover_paths),
-                ).all()
-                for uid, fid, path in rows:
-                    if cover_by_unit.get(uid) == path and uid not in cover_file_map:
-                        cover_file_map[uid] = fid
+            # 每个单元的封面文件（手动封面 > 有人脸优先 > 首个文件，批量查询防 N+1）
+            cover_map = q.get_unit_cover_files(session, unit_ids)
 
             # 根目录名（单次查询）
             root_map = {r.id: r for r in q.get_all_roots(session)}
@@ -76,7 +48,7 @@ def list_units():
                         Path(root_map[u.library_root_id].path).name
                         if u.library_root_id in root_map else None
                     ),
-                    cover_file_id=cover_file_map.get(u.id) or first_map.get(u.id),
+                    cover_file_id=cover_map[u.id][0] if u.id in cover_map else None,
                     created_at=u.created_at.isoformat() if u.created_at else None,
                     content_modified_at=(
                         u.content_modified_at.isoformat()
@@ -148,22 +120,8 @@ def get_unit(unit_id: int):
             u = q.get_unit_by_id(session, unit_id)
             if not u:
                 raise HTTPException(status_code=404, detail=f"单元不存在: {unit_id}")
-            # 封面 ID：手动 cover_path 优先
-            cover_file_id = None
-            if u.cover_path:
-                row = session.query(MediaFile.id).filter(
-                    MediaFile.resource_unit_id == unit_id,
-                    MediaFile.path == u.cover_path,
-                ).first()
-                cover_file_id = row[0] if row else None
-            if cover_file_id is None:
-                first_file = (
-                    session.query(MediaFile.id)
-                    .filter(MediaFile.resource_unit_id == unit_id)
-                    .order_by(MediaFile.id)
-                    .first()
-                )
-                cover_file_id = first_file[0] if first_file else None
+            cover_map = q.get_unit_cover_files(session, [unit_id])
+            cover_file_id = cover_map[unit_id][0] if unit_id in cover_map else None
             return UnitItem(
                 id=u.id, name=u.name, path=u.path,
                 file_count=u.file_count, total_size=u.total_size,

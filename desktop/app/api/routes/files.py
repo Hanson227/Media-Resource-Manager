@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 # HEIC/HEIF 浏览器不原生支持：注册 Pillow 插件后，在内存中转为 JPEG 传输。
 # 注册实现收敛在 image_helpers（幂等，导入即生效），避免这里漏注册时
 # pHash/dHash/缩略图静默解不开 HEIC。
+from app.utils.constants import MediaType
 from app.utils.image_helpers import ensure_heif_support, open_image_rgb_oriented
 from app.utils.media_types import get_mime_type
 
@@ -252,18 +253,24 @@ def get_file_thumbnail(file_id: int, request: Request):
 
     unit_path: Path | None = None
     src: Path | None = None
+    preferred_ms: int | None = None
     try:
         with DatabaseManager.session() as session:
             f = q.get_file_by_id(session, file_id)
             if not f:
                 raise HTTPException(status_code=404, detail=f"文件不存在: {file_id}")
             src = Path(f.path) if f.path else None
+            if f.media_type == MediaType.VIDEO.value:
+                preferred_ms = q.get_best_face_frame_ms_map(session, [file_id]).get(file_id)
 
             # 缓存文件名只带 file_id，而 file_id 会被复用（重置数据库后从 1 重新
             # 分配；删除最大 id 后下一条也拿到同一 id）。"文件存在"不等于"内容
             # 属于这个文件" —— 必须用 .meta（源路径+mtime+size）校验归属。
             if cfg and cfg.thumbnail_cache_dir:
-                hit = gen.valid_cache_path(file_id, Path(cfg.thumbnail_cache_dir), src)
+                hit = gen.valid_cache_path(
+                    file_id, Path(cfg.thumbnail_cache_dir), src,
+                    preferred_ms=preferred_ms,
+                )
                 if hit:
                     return FileResponse(str(hit), media_type=media_type,
                                         headers=_THUMB_HEADERS)
@@ -271,7 +278,10 @@ def get_file_thumbnail(file_id: int, request: Request):
             unit = q.get_unit_by_id(session, f.resource_unit_id)
             if unit:
                 unit_path = Path(unit.path)
-                hit = gen.valid_cache_path(file_id, unit_path / ".thumbnails", src)
+                hit = gen.valid_cache_path(
+                    file_id, unit_path / ".thumbnails", src,
+                    preferred_ms=preferred_ms,
+                )
                 if hit:
                     return FileResponse(str(hit), media_type=media_type,
                                         headers=_THUMB_HEADERS)
@@ -286,7 +296,9 @@ def get_file_thumbnail(file_id: int, request: Request):
         cache_dir = (cfg.thumbnail_cache_dir if cfg and cfg.thumbnail_cache_dir
                      else unit_path / ".thumbnails")
         try:
-            info = gen.generate(src, Path(cache_dir), file_id=file_id)
+            info = gen.generate(
+                src, Path(cache_dir), file_id=file_id, preferred_ms=preferred_ms,
+            )
             if info.thumbnail_path.exists():
                 return FileResponse(str(info.thumbnail_path), media_type=media_type,
                                     headers=_THUMB_HEADERS)
