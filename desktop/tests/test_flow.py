@@ -9002,6 +9002,61 @@ def test_tags_and_messages_validation():
           client.delete("/api/messages/9999999").status_code == 404)
 
 
+def test_stream_range_cache_and_invalidation():
+    """测试 50: /api/files/{id}/stream 短 TTL 路径缓存减少重复查库并在删除后失效。"""
+    section("测试 50: 视频流短 TTL 路径缓存与删除失效")
+    import shutil
+    from unittest.mock import patch
+    from app.api.server import create_app
+
+    tmp = Path(tempfile.mkdtemp(prefix="stream_cache_"))
+    unit_id = None
+    try:
+        unit_dir = tmp / "单元"
+        unit_dir.mkdir(parents=True)
+        clip = unit_dir / "sample.mp4"
+        clip.write_bytes(b"0123456789ABCDEF" * 8)
+
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp))
+            unit = q.create_unit(
+                session, str(unit_dir), "单元", root.id,
+                file_count=1, total_size=clip.stat().st_size,
+            )
+            unit_id = unit.id
+            mf = q.insert_media_file(
+                session, path=str(clip), filename=clip.name,
+                extension=".mp4", media_type="video",
+                size_bytes=clip.stat().st_size, resource_unit_id=unit.id,
+            )
+            fid = mf.id
+
+        client = TestClient(create_app(AppConfig()))
+        orig_get = q.get_file_by_id
+        calls = []
+
+        def _counting_get(session, file_id):
+            calls.append(file_id)
+            return orig_get(session, file_id)
+
+        with patch.object(q, "get_file_by_id", side_effect=_counting_get):
+            r1 = client.get(f"/api/files/{fid}/stream", headers={"Range": "bytes=0-15"})
+            r2 = client.get(f"/api/files/{fid}/stream", headers={"Range": "bytes=16-31"})
+            check("首次 Range 请求返回 206", r1.status_code == 206 and r1.content == b"0123456789ABCDEF")
+            check("二次 Range 请求返回 206", r2.status_code == 206 and r2.content == b"0123456789ABCDEF")
+            check(f"第二次 Range 命中路径缓存（仅查库 1 次，实测 {len(calls)} 次）", len(calls) == 1)
+
+        r_del = client.delete(f"/api/files/{fid}", params={"mode": "record"})
+        check("仅移除数据库记录成功 (200)", r_del.status_code == 200)
+        r_after = client.get(f"/api/files/{fid}/stream", headers={"Range": "bytes=0-15"})
+        check("删除记录后流缓存失效并返回 404", r_after.status_code == 404)
+    finally:
+        with DatabaseManager.session() as session:
+            if unit_id is not None:
+                q.delete_resource_unit(session, unit_id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9174,6 +9229,7 @@ def main():
         test_mainwindow_settings_hot_reload_grid()
         test_change_pin_loopback_guard()
         test_tags_and_messages_validation()
+        test_stream_range_cache_and_invalidation()
 
     finally:
         # 清理数据库连接

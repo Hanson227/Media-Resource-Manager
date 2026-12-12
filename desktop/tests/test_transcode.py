@@ -554,6 +554,92 @@ def test_quality_scaling() -> None:
                      .read_text(encoding="utf-8")).get("max_height") == 0)
 
 
+def test_remux_fast_path_and_fallback() -> None:
+    """兼容 H.264 源优先走 remux(-c:v copy) 直通封装，失败自动回退重编码。"""
+    section("测试 8c: H.264 智能直通封装 (remux) 与回退")
+    check("parse_probe_info 已导出", hasattr(ts, "parse_probe_info"))
+    check("can_remux_video 已导出", hasattr(ts, "can_remux_video"))
+    if hasattr(ts, "parse_probe_info") and hasattr(ts, "can_remux_video"):
+        sample_h264 = (
+            "Duration: 00:01:23.45, start: 0.000000, bitrate: 1500 kb/s\n"
+            "  Stream #0:0(eng): Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 30 fps\n"
+            "  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp\n"
+        )
+        p1 = ts.parse_probe_info(sample_h264)
+        check("解析出视频编码 h264", p1.video_codec == "h264")
+        check("解析出像素格式 yuv420p", p1.pix_fmt == "yuv420p")
+        check("解析出高度 1080", p1.height == 1080)
+        check("解析出音频编码 aac", p1.audio_codec == "aac")
+        check("1080p 目标 1080 允许 remux", ts.can_remux_video(p1, 1080) is True)
+        check("1080p 目标 0(原画) 允许 remux", ts.can_remux_video(p1, 0) is True)
+        check("1080p 目标 720 需要缩放 → 不走 remux", ts.can_remux_video(p1, 720) is False)
+
+        p_10bit = ts.parse_probe_info(
+            "  Stream #0:0: Video: h264 (High 10), yuv420p10le(tv), 1280x720, 24 fps\n"
+        )
+        check("10-bit H.264 不走 remux", ts.can_remux_video(p_10bit, 1080) is False)
+
+        p_hevc = ts.parse_probe_info(
+            "  Stream #0:0: Video: hevc (Main), yuv420p(tv), 1280x720, 24 fps\n"
+        )
+        check("HEVC 不走 remux", ts.can_remux_video(p_hevc, 1080) is False)
+
+    if not ts.ffmpeg_executable():
+        check("缺少 ffmpeg，跳过真实 remux 测试", True)
+        return
+
+    mkv = _MEDIA_DIR / "remux_h264.mkv"
+    if not _generate_test_video(mkv, seconds=1.0, size="640x360"):
+        check("生成 360p 测试 MKV 失败，跳过", True)
+        return
+    fid = _insert_file(mkv, "video", duration_ms=1000)
+
+    res_remux = ts.transcode(fid, _CONFIG, max_height=1080)
+    check("MKV H.264/360p (目标 1080p) 转码成功", res_remux.status == ts.STATUS_DONE)
+    check("实际走 remux 模式", getattr(res_remux, "mode", None) == "remux")
+    if res_remux.output_path and res_remux.output_path.is_file():
+        raw = res_remux.output_path.read_bytes()
+        check("remux 输出 moov 在 mdat 之前 (faststart)",
+              raw.find(b"moov") != -1 and raw.find(b"mdat") != -1
+              and raw.find(b"moov") < raw.find(b"mdat"))
+    meta_remux = json.loads(
+        ts.cache_entry(ts.load_source(fid), _CONFIG, 1080).meta_path
+        .read_text(encoding="utf-8")
+    )
+    check("meta 记录 mode=remux", meta_remux.get("mode") == "remux")
+
+    # 同一 MKV 若强制降到 240/480? 用 720p MKV 降至 480p 验证走 encode
+    mkv_720 = _MEDIA_DIR / "remux_720p.mkv"
+    if _generate_test_video(mkv_720, seconds=0.6, size="1280x720"):
+        fid_720 = _insert_file(mkv_720, "video", duration_ms=600)
+        res_scale = ts.transcode(fid_720, _CONFIG, max_height=480)
+        check("720p 降至 480p 走 encode 模式",
+              res_scale.status == ts.STATUS_DONE and getattr(res_scale, "mode", None) == "encode")
+        sz = _probe_video_size(res_scale.output_path)
+        check("缩放后高度为 480", bool(sz) and sz[1] == 480)
+
+        # 回退测试：remux 首次返回非 0 时自动回退重编码
+        if hasattr(ts, "_run_ffmpeg_once"):
+            ts.clear_cache(fid_720, _CONFIG, max_height=1080)
+            orig_run = ts._run_ffmpeg_once
+            calls = []
+
+            def _fail_remux_first(command, *args, **kwargs):
+                calls.append(list(command))
+                if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+                    return (1, "simulated muxer error", False, 0)
+                return orig_run(command, *args, **kwargs)
+
+            ts._run_ffmpeg_once = _fail_remux_first
+            try:
+                res_fb = ts.transcode(fid_720, _CONFIG, max_height=1080)
+                check("remux 失败后自动回退 encode 并成功",
+                      res_fb.status == ts.STATUS_DONE and getattr(res_fb, "mode", None) == "encode")
+                check("共触发 2 次 ffmpeg（remux → encode 回退）", len(calls) == 2)
+            finally:
+                ts._run_ffmpeg_once = orig_run
+
+
 # ============================================================
 # 测试 9: HTTP 契约（TestClient）
 # ============================================================
@@ -743,6 +829,7 @@ def main() -> int:
         test_clear_cache()
         test_real_transcode()
         test_quality_scaling()
+        test_remux_fast_path_and_fallback()
         test_api_status_and_stream()
         test_api_background_task()
     except Exception as exc:  # noqa: BLE001 — 测试异常要报出来并计失败

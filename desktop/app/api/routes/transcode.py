@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.api import task_registry as registry
+from app.db.engine import DatabaseManager
 from app.services import transcode_service as ts
 from app.services.dedup_gate import acquire_dedup_gate, release_dedup_gate
 
@@ -92,6 +93,54 @@ _running: dict[int, _RunningEntry] = {}
 
 _running_lock = threading.Lock()
 """保护 `_running`，同时让「检查是否在跑 → 登记 → 起线程」成为原子操作。"""
+
+_TRANSCODE_STREAM_CACHE_TTL = 15.0
+_TRANSCODE_STREAM_CACHE_MAX = 128
+_transcode_stream_cache: dict[tuple[int, int, int], tuple[float, Path, str]] = {}
+_transcode_stream_lock = threading.Lock()
+
+
+def _invalidate_transcode_stream_cache(file_id: int, height: Optional[int] = None) -> None:
+    with _transcode_stream_lock:
+        for k in [
+            key for key in _transcode_stream_cache
+            if key[1] == file_id and (height is None or key[2] == height)
+        ]:
+            _transcode_stream_cache.pop(k, None)
+
+
+def _get_cached_transcode_stream(file_id: int, height: int) -> Optional[tuple[Path, str]]:
+    eng = getattr(DatabaseManager, "_engine", None)
+    if eng is None:
+        return None
+    key = (id(eng), file_id, height)
+    now = time.monotonic()
+    with _transcode_stream_lock:
+        entry = _transcode_stream_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, output_path, dl_name = entry
+        if now >= expires_at:
+            _transcode_stream_cache.pop(key, None)
+            return None
+        return output_path, dl_name
+
+
+def _put_cached_transcode_stream(file_id: int, height: int, output_path: Path, dl_name: str) -> None:
+    eng = getattr(DatabaseManager, "_engine", None)
+    if eng is None:
+        return
+    now = time.monotonic()
+    with _transcode_stream_lock:
+        if len(_transcode_stream_cache) >= _TRANSCODE_STREAM_CACHE_MAX:
+            expired = [k for k, v in _transcode_stream_cache.items() if now >= v[0]]
+            for k in expired:
+                _transcode_stream_cache.pop(k, None)
+            if len(_transcode_stream_cache) >= _TRANSCODE_STREAM_CACHE_MAX:
+                _transcode_stream_cache.pop(next(iter(_transcode_stream_cache)), None)
+        _transcode_stream_cache[(id(eng), file_id, height)] = (
+            now + _TRANSCODE_STREAM_CACHE_TTL, output_path, dl_name,
+        )
 
 
 def _set_running_progress(file_id: int, progress: Optional[int] = None,
@@ -324,6 +373,7 @@ def start_transcode(payload: StartRequest, request: Request) -> dict:
             }
 
         if payload.force:
+            _invalidate_transcode_stream_cache(payload.file_id, height)
             removed = ts.clear_cache(payload.file_id, config, height)
             if removed:
                 logger.info(
@@ -392,22 +442,30 @@ def cancel_transcode(payload: CancelRequest, request: Request) -> dict:
 def stream_transcoded(file_id: int, request: Request,
                       max_height: Optional[int] = None):
     """播放指定画质的转码缓存（仅 done 时可读；支持 Range，手机可拖动进度条）。"""
-    source = _validate_source(file_id)
     config = request.app.state.config
     height = _target_height(config, max_height)
 
-    output = ts.get_cached_output(source, config, height)
-    if output is None:
-        with _running_lock:
-            running = _running.get(file_id)
-        if running is not None and running.max_height == height:
-            raise HTTPException(status_code=409, detail="转码进行中，请稍后再试")
-        raise HTTPException(status_code=404, detail="转码缓存不存在，请先发起转码")
+    cached = _get_cached_transcode_stream(file_id, height)
+    if cached is not None and cached[0].is_file():
+        output, dl_name = cached
+    else:
+        if cached is not None:
+            _invalidate_transcode_stream_cache(file_id, height)
+        source = _validate_source(file_id)
+        output = ts.get_cached_output(source, config, height)
+        if output is None:
+            with _running_lock:
+                running = _running.get(file_id)
+            if running is not None and running.max_height == height:
+                raise HTTPException(status_code=409, detail="转码进行中，请稍后再试")
+            raise HTTPException(status_code=404, detail="转码缓存不存在，请先发起转码")
+        dl_name = Path(source.filename).stem + ".mp4"
+        _put_cached_transcode_stream(file_id, height, output, dl_name)
 
     return FileResponse(
         str(output),
         media_type="video/mp4",
-        filename=Path(source.filename).stem + ".mp4",
+        filename=dl_name,
         content_disposition_type="inline",
         headers={"Cache-Control": "private, max-age=3600"},
     )

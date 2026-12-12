@@ -54,7 +54,8 @@ __all__ = [
     "transcode", "clear_cache", "mark_canceled", "parse_duration_seconds",
     "compute_progress_percent", "parse_out_time_us",
     "TRANSCODE_HEIGHT_OPTIONS", "DEFAULT_MAX_HEIGHT", "normalize_max_height",
-    "height_tag",
+    "height_tag", "MediaProbeInfo", "parse_probe_info",
+    "can_remux_video", "can_remux_audio",
 ]
 
 # ============================================================
@@ -108,6 +109,10 @@ _ERROR_TAIL_CHARS = 400
 # ffmpeg 的 `out_time_ms` 字段名有误导性：它的单位其实是**微秒**（历史遗留命名）。
 # 进度换算必须按微秒处理，否则 1 秒会被算成 0.0001%，进度条永远不动。
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?:\s*Video:\s*([a-zA-Z0-9_]+)(.*)")
+_AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?:\s*Audio:\s*([a-zA-Z0-9_]+)")
+_DIM_RE = re.compile(r"(?:^|[\s,])(\d{2,5})x(\d{2,5})(?:[\s,\[]|$)")
+_PIX_FMT_RE = re.compile(r"(?:^|[\s,])((?:yuv|yuvj|rgb|bgr|gbrp|gray|nv12|nv21|p010|p016)[a-z0-9]*)\b")
 
 # Windows 下不让 ffmpeg 弹黑框；非 Windows 上该常量不存在，取 0。
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -173,6 +178,17 @@ class TranscodeStatus:
 
 
 @dataclass(frozen=True)
+class MediaProbeInfo:
+    """`ffmpeg -i` stderr 解析出的流信息，用于判定能否免重编码直通封装。"""
+
+    duration_sec: Optional[float] = None
+    video_codec: Optional[str] = None
+    pix_fmt: Optional[str] = None
+    height: Optional[int] = None
+    audio_codec: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class TranscodeResult:
     """`transcode()` 的返回值（后台线程与测试共用）。"""
 
@@ -183,6 +199,7 @@ class TranscodeResult:
     output_path: Optional[Path] = None
     cached: bool = False
     elapsed_ms: int = 0
+    mode: str = "encode"
 
 
 # ============================================================
@@ -318,7 +335,7 @@ def _meta_matches_source(meta: dict, source: TranscodeSource,
 
 def _write_meta(entry: TranscodeCache, source: TranscodeSource, *,
                 status: str, progress: int, error: str = "",
-                elapsed_ms: int = 0) -> None:
+                elapsed_ms: int = 0, mode: str = "") -> None:
     """原子写 meta（先写临时文件再 os.replace，读方不会读到半个 JSON）。"""
     payload = {
         "file_id": source.file_id,
@@ -333,6 +350,8 @@ def _write_meta(entry: TranscodeCache, source: TranscodeSource, *,
         "output": str(entry.output_path),
         "updated_at": time.time(),
     }
+    if mode:
+        payload["mode"] = mode
     try:
         entry.meta_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = entry.meta_path.with_name(entry.meta_path.name + ".tmp")
@@ -475,6 +494,60 @@ def parse_duration_seconds(stderr_text: str) -> Optional[float]:
     return total if total > 0 else None
 
 
+def parse_probe_info(stderr_text: str) -> MediaProbeInfo:
+    """从 ``ffmpeg -i <input>`` 的 stderr 解析时长、视频/音频编码、像素格式与高度。"""
+    text = stderr_text or ""
+    duration_sec = parse_duration_seconds(text)
+    video_codec: Optional[str] = None
+    pix_fmt: Optional[str] = None
+    height: Optional[int] = None
+    audio_codec: Optional[str] = None
+
+    vm = _VIDEO_STREAM_RE.search(text)
+    if vm:
+        video_codec = vm.group(1).lower()
+        rest = vm.group(2) or ""
+        pm = _PIX_FMT_RE.search(rest.lower())
+        if pm:
+            pix_fmt = pm.group(1)
+        dm = _DIM_RE.search(rest)
+        if dm:
+            height = int(dm.group(2))
+
+    am = _AUDIO_STREAM_RE.search(text)
+    if am:
+        audio_codec = am.group(1).lower()
+
+    return MediaProbeInfo(
+        duration_sec=duration_sec,
+        video_codec=video_codec,
+        pix_fmt=pix_fmt,
+        height=height,
+        audio_codec=audio_codec,
+    )
+
+
+def can_remux_video(probe: MediaProbeInfo, max_height: int) -> bool:
+    """源视频是否可跳过重编码直接 `-c:v copy`（H.264 + 8bit 4:2:0 且无需缩放）。"""
+    if probe.video_codec != "h264":
+        return False
+    if probe.pix_fmt not in ("yuv420p", "yuvj420p"):
+        return False
+    if max_height > 0:
+        if probe.height is None or probe.height > max_height:
+            return False
+    return True
+
+
+def can_remux_audio(probe: MediaProbeInfo, source_path: Path) -> bool:
+    """源音频是否可直接 `-c:a copy`（无音轨或 MP4/MKV 中的 AAC）。"""
+    if probe.audio_codec is None:
+        return True
+    if probe.audio_codec != "aac":
+        return False
+    return source_path.suffix.lower() not in (".ts", ".m2ts", ".flv")
+
+
 def parse_out_time_us(line: str) -> Optional[int]:
     """解析 ``-progress`` 输出的 ``out_time_ms=<微秒>`` 行（字段名有误导性）。"""
     text = (line or "").strip()
@@ -502,8 +575,8 @@ def compute_progress_percent(out_time_us: int, total_seconds: Optional[float]) -
 # ffmpeg 执行
 # ============================================================
 
-def _probe_duration(executable: str, source_path: Path) -> Optional[float]:
-    """用 ``ffmpeg -i`` 的输出解析总时长（无 ffprobe 环境的唯一办法）。"""
+def _probe_media(executable: str, source_path: Path) -> MediaProbeInfo:
+    """用一次 ``ffmpeg -i`` 调用同时探测时长与音视频编码参数。"""
     command = [executable, "-hide_banner", "-i", str(source_path)]
     try:
         proc = subprocess.run(
@@ -516,10 +589,18 @@ def _probe_duration(executable: str, source_path: Path) -> Optional[float]:
             timeout=_FFMPEG_TIMEOUT_SEC,
             creationflags=_CREATE_NO_WINDOW,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning(f"探测视频时长失败 {source_path}: {exc}")
-        return None
-    return parse_duration_seconds(proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired, AttributeError) as exc:
+        logger.warning(f"探测视频信息失败 {source_path}: {exc}")
+        return MediaProbeInfo()
+    return parse_probe_info(proc.stderr or "")
+
+
+def _probe_duration(executable: str, source_path: Path) -> Optional[float]:
+    """用 ``ffmpeg -i`` 的输出解析总时长（无 ffprobe 环境的唯一办法）。"""
+    return _probe_media(executable, source_path).duration_sec
+
+
+_DEFAULT_PROBE_DURATION = _probe_duration
 
 
 def _tail(text: str, limit: int = _ERROR_TAIL_CHARS) -> str:
@@ -579,6 +660,112 @@ def _cleanup_stale_entries(source: TranscodeSource, keep: TranscodeCache,
             logger.warning(f"清理旧转码缓存失败 {path}: {exc}")
 
 
+def _build_ffmpeg_command(
+    executable: str,
+    source_path: Path,
+    tmp_path: Path,
+    height: int,
+    *,
+    remux_video: bool,
+    remux_audio: bool,
+    has_audio: bool,
+) -> list[str]:
+    """构建 ffmpeg 转码或快速直通封装命令行。"""
+    if remux_video:
+        audio_args = (
+            ["-c:a", "copy"]
+            if (has_audio and remux_audio)
+            else (["-c:a", "aac", "-b:a", "128k"] if has_audio else ["-an"])
+        )
+        return [
+            executable, "-y", "-nostdin",
+            "-i", str(source_path),
+            "-c:v", "copy",
+            *audio_args,
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats",
+            str(tmp_path),
+        ]
+
+    command = [
+        executable, "-y", "-nostdin",
+        "-i", str(source_path),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p",  # 手机/旧浏览器只认 yuv420p，10bit 源必须转 8bit
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        str(tmp_path),
+    ]
+    if height > 0:
+        # 只降不升：min(ih, height) 保证低分辨率源不被放大。
+        # 逗号是 filtergraph 的分隔符，表达式内的逗号必须转义。
+        scale = f"scale=-2:min(ih\\,{height})"
+        command[command.index("-c:v"):command.index("-c:v")] = ["-vf", scale]
+    return command
+
+
+def _run_ffmpeg_once(
+    command: list[str],
+    file_id: int,
+    duration: Optional[float],
+    *,
+    progress_prefix: str,
+    on_progress: Optional[Callable[[int, str], None]],
+    cancel_check: Optional[Callable[[], bool]],
+) -> tuple[int, str, bool, int]:
+    """执行单次 ffmpeg 进程并汇报进度，返回 (returncode, stderr_text, canceled, progress)。"""
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_CREATE_NO_WINDOW,
+    )
+
+    # stderr 必须并发排空：stdout 与 stderr 双管道且只读 stdout 时，
+    # stderr 写满管道缓冲区（64KB）会让 ffmpeg 阻塞，转码永远不结束。
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        try:
+            for line in proc.stderr:  # type: ignore[union-attr]
+                stderr_chunks.append(line)
+        except Exception:  # noqa: BLE001 — 进程被终止时读取会中断
+            pass
+
+    drain_thread = threading.Thread(
+        target=_drain_stderr, daemon=True, name=f"transcode-stderr-{file_id}")
+    drain_thread.start()
+
+    canceled = False
+    progress = 0
+    try:
+        for raw_line in proc.stdout:  # type: ignore[union-attr]
+            if cancel_check is not None and _safe_cancel(cancel_check):
+                canceled = True
+                break
+            out_time_us = parse_out_time_us(raw_line)
+            if out_time_us is not None:
+                progress = compute_progress_percent(out_time_us, duration)
+                _emit_progress(on_progress, progress, f"{progress_prefix} {progress}%")
+                continue
+            if raw_line.strip() == "progress=end":
+                progress = 100
+                _emit_progress(on_progress, progress, "转码收尾")
+    finally:
+        if canceled:
+            _terminate(proc)
+        drain_thread.join(timeout=_TERMINATE_WAIT_SEC)
+        if proc.poll() is None:
+            _terminate(proc)
+        proc.wait()
+
+    return proc.returncode, "".join(stderr_chunks), canceled, progress
+
+
 # ============================================================
 # 主流程
 # ============================================================
@@ -611,11 +798,14 @@ def transcode(file_id: int, config,
     # force 由路由层先 clear_cache 再调用本函数。
     if is_cache_hit(source, config, height):
         entry = cache_entry(source, config, height)
+        meta = _read_meta(entry.meta_path) or {}
+        cached_mode = str(meta.get("mode") or "encode")
         _emit_progress(on_progress, 100, "命中转码缓存")
         return TranscodeResult(
             file_id=file_id, status=STATUS_DONE, message="命中转码缓存",
             progress=100, output_path=entry.output_path, cached=True,
             elapsed_ms=int((time.monotonic() - started) * 1000),
+            mode=cached_mode,
         )
 
     entry = cache_entry(source, config, height)
@@ -652,37 +842,62 @@ def transcode(file_id: int, config,
             progress=0, elapsed_ms=int((time.monotonic() - started) * 1000),
         )
 
-    duration = _probe_duration(executable, source.path)
+    if _probe_duration is not _DEFAULT_PROBE_DURATION:
+        duration = _probe_duration(executable, source.path)
+        probe = MediaProbeInfo(duration_sec=duration)
+    else:
+        probe = _probe_media(executable, source.path)
+        duration = probe.duration_sec
     if duration is None and source.duration_ms:
         # ffmpeg 解析不出 Duration 时退回数据库里记录的视频时长
         duration = float(source.duration_ms) / 1000.0
 
-    command = [
-        executable, "-y", "-nostdin",
-        "-i", str(source.path),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-pix_fmt", "yuv420p",  # 手机/旧浏览器只认 yuv420p，10bit 源必须转 8bit
-        "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats",
-        str(entry.tmp_path),
-    ]
-    if height > 0:
-        # 只降不升：min(ih, height) 保证低分辨率源不被放大。
-        # 逗号是 filtergraph 的分隔符，表达式内的逗号必须转义。
-        scale = f"scale=-2:min(ih\\,{height})"
-        command[command.index("-c:v"):command.index("-c:v")] = ["-vf", scale]
+    use_remux = can_remux_video(probe, height)
+    mode = "remux" if use_remux else "encode"
+    command = _build_ffmpeg_command(
+        executable,
+        source.path,
+        entry.tmp_path,
+        height,
+        remux_video=use_remux,
+        remux_audio=can_remux_audio(probe, source.path),
+        has_audio=(probe.audio_codec is not None),
+    )
 
     try:
-        proc = subprocess.Popen(
+        returncode, stderr_text, canceled, progress = _run_ffmpeg_once(
             command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=_CREATE_NO_WINDOW,
+            file_id,
+            duration,
+            progress_prefix="快速封装中" if use_remux else "转码中",
+            on_progress=on_progress,
+            cancel_check=cancel_check,
         )
+        # 快速封装失败时自动回退完整重编码，避免本来能播的视频报错
+        if use_remux and not canceled and returncode != 0:
+            logger.warning(
+                f"快速封装失败，回退标准转码 file_id={file_id} rc={returncode}: {_tail(stderr_text)}"
+            )
+            entry.tmp_path.unlink(missing_ok=True)
+            mode = "encode"
+            _emit_progress(on_progress, 0, "回退标准转码")
+            fallback_cmd = _build_ffmpeg_command(
+                executable,
+                source.path,
+                entry.tmp_path,
+                height,
+                remux_video=False,
+                remux_audio=False,
+                has_audio=(probe.audio_codec is not None),
+            )
+            returncode, stderr_text, canceled, progress = _run_ffmpeg_once(
+                fallback_cmd,
+                file_id,
+                duration,
+                progress_prefix="转码中",
+                on_progress=on_progress,
+                cancel_check=cancel_check,
+            )
     except OSError as exc:
         message = f"启动 ffmpeg 失败: {exc}"
         logger.error(message)
@@ -693,46 +908,6 @@ def transcode(file_id: int, config,
             file_id=file_id, status=STATUS_FAILED, message=message,
             progress=0, elapsed_ms=int((time.monotonic() - started) * 1000),
         )
-
-    # stderr 必须并发排空：stdout 与 stderr 双管道且只读 stdout 时，
-    # stderr 写满管道缓冲区（64KB）会让 ffmpeg 阻塞，转码永远不结束。
-    stderr_chunks: list[str] = []
-
-    def _drain_stderr() -> None:
-        try:
-            for line in proc.stderr:  # type: ignore[union-attr]
-                stderr_chunks.append(line)
-        except Exception:  # noqa: BLE001 — 进程被终止时读取会中断
-            pass
-
-    drain_thread = threading.Thread(
-        target=_drain_stderr, daemon=True, name=f"transcode-stderr-{file_id}")
-    drain_thread.start()
-
-    canceled = False
-    progress = 0
-    try:
-        for raw_line in proc.stdout:  # type: ignore[union-attr]
-            if cancel_check is not None and _safe_cancel(cancel_check):
-                canceled = True
-                break
-            out_time_us = parse_out_time_us(raw_line)
-            if out_time_us is not None:
-                progress = compute_progress_percent(out_time_us, duration)
-                _emit_progress(on_progress, progress, f"转码中 {progress}%")
-                continue
-            if raw_line.strip() == "progress=end":
-                progress = 100
-                _emit_progress(on_progress, progress, "转码收尾")
-    finally:
-        if canceled:
-            _terminate(proc)
-        drain_thread.join(timeout=_TERMINATE_WAIT_SEC)
-        if proc.poll() is None:
-            _terminate(proc)
-        proc.wait()
-
-    stderr_text = "".join(stderr_chunks)
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
     if canceled:
@@ -745,10 +920,9 @@ def transcode(file_id: int, config,
                     error="", elapsed_ms=elapsed_ms)
         return TranscodeResult(
             file_id=file_id, status=STATUS_CANCELED, message="已取消",
-            progress=progress, elapsed_ms=elapsed_ms,
+            progress=progress, elapsed_ms=elapsed_ms, mode=mode,
         )
 
-    returncode = proc.returncode
     if returncode != 0:
         error = _tail(stderr_text) or f"ffmpeg 退出码 {returncode}"
         logger.warning(f"转码失败 file_id={file_id} rc={returncode}: {error}")
@@ -761,7 +935,7 @@ def transcode(file_id: int, config,
         return TranscodeResult(
             file_id=file_id, status=STATUS_FAILED,
             message="转码失败（详见服务端日志）", progress=0,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=elapsed_ms, mode=mode,
         )
 
     # 原子发布：tmp → 正式缓存名，避免播放端点读到半截文件。
@@ -780,17 +954,18 @@ def transcode(file_id: int, config,
                     elapsed_ms=elapsed_ms)
         return TranscodeResult(
             file_id=file_id, status=STATUS_FAILED, message=message,
-            progress=0, elapsed_ms=elapsed_ms,
+            progress=0, elapsed_ms=elapsed_ms, mode=mode,
         )
 
     _emit_progress(on_progress, 100, "转码完成")
     _write_meta(entry, source, status=STATUS_DONE, progress=100, error="",
-                elapsed_ms=elapsed_ms)
+                elapsed_ms=elapsed_ms, mode=mode)
     logger.info(
-        f"转码完成 file_id={file_id} -> {entry.output_path} ({elapsed_ms}ms)")
+        f"转码完成({mode}) file_id={file_id} -> {entry.output_path} ({elapsed_ms}ms)")
     return TranscodeResult(
         file_id=file_id, status=STATUS_DONE, message="转码完成", progress=100,
         output_path=entry.output_path, cached=False, elapsed_ms=elapsed_ms,
+        mode=mode,
     )
 
 

@@ -5,6 +5,8 @@
 
 import io
 import logging
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -53,6 +55,56 @@ def _get_thumb_gen(
 
 # 缩略图 HTTP 缓存头：封面变更后手机端能较快更新
 _THUMB_HEADERS = {"Cache-Control": "private, max-age=86400"}
+
+# 视频/图片流路径短 TTL 缓存：iOS Safari 播视频发几十次 Range 请求时免重复开 SQLite 会话
+_STREAM_CACHE_TTL = 15.0
+_STREAM_CACHE_MAX = 256
+_stream_meta_cache: dict[tuple[int, int], tuple[float, Path, str, str]] = {}
+_stream_meta_lock = threading.Lock()
+
+
+def invalidate_stream_cache(file_id: Optional[int] = None) -> None:
+    """清理流路径缓存；传入 file_id 时仅清除该文件的缓存条目。"""
+    with _stream_meta_lock:
+        if file_id is None:
+            _stream_meta_cache.clear()
+        else:
+            for key in [k for k in _stream_meta_cache if k[1] == file_id]:
+                _stream_meta_cache.pop(key, None)
+
+
+def _get_cached_stream_meta(file_id: int) -> Optional[tuple[Path, str, str]]:
+    eng = getattr(DatabaseManager, "_engine", None)
+    if eng is None:
+        return None
+    key = (id(eng), file_id)
+    now = time.monotonic()
+    with _stream_meta_lock:
+        entry = _stream_meta_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, path, filename, extension = entry
+        if now >= expires_at:
+            _stream_meta_cache.pop(key, None)
+            return None
+        return path, filename, extension
+
+
+def _put_cached_stream_meta(file_id: int, path: Path, filename: str, extension: str) -> None:
+    eng = getattr(DatabaseManager, "_engine", None)
+    if eng is None:
+        return
+    now = time.monotonic()
+    with _stream_meta_lock:
+        if len(_stream_meta_cache) >= _STREAM_CACHE_MAX:
+            expired = [k for k, v in _stream_meta_cache.items() if now >= v[0]]
+            for k in expired:
+                _stream_meta_cache.pop(k, None)
+            if len(_stream_meta_cache) >= _STREAM_CACHE_MAX:
+                _stream_meta_cache.pop(next(iter(_stream_meta_cache)), None)
+        _stream_meta_cache[(id(eng), file_id)] = (
+            now + _STREAM_CACHE_TTL, path, filename, extension,
+        )
 
 router = APIRouter(prefix="/api/files", tags=["文件"])
 
@@ -117,6 +169,8 @@ def _delete_one(file_id: int, mode: str, cfg) -> tuple[bool, str]:
     """
     from app.services import unit_service
     result = unit_service.delete_file(file_id, mode=mode, config=cfg)
+    if result.ok:
+        invalidate_stream_cache(file_id)
     return result.ok, result.message
 
 
@@ -245,16 +299,25 @@ def get_file_thumbnail(file_id: int, request: Request):
 @router.get("/{file_id}/stream")
 def stream_file(file_id: int):
     """流式传输原始媒体文件（支持 Range 请求头）。"""
-    with DatabaseManager.session() as session:
-        f = q.get_file_by_id(session, file_id)
-        if not f:
-            raise HTTPException(status_code=404, detail="文件不存在")
+    cached = _get_cached_stream_meta(file_id)
+    if cached is not None and cached[0].is_file():
+        path, filename, extension = cached
+    else:
+        if cached is not None:
+            invalidate_stream_cache(file_id)
+        with DatabaseManager.session() as session:
+            f = q.get_file_by_id(session, file_id)
+            if not f:
+                raise HTTPException(status_code=404, detail="文件不存在")
+            path = Path(f.path)
+            filename = f.filename
+            extension = f.extension
 
-    path = Path(f.path)
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="文件已在磁盘上移除")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="文件已在磁盘上移除")
+        _put_cached_stream_meta(file_id, path, filename, extension)
 
-    media_type = get_mime_type(f.extension)
+    media_type = get_mime_type(extension)
     # HEIC/HEIF 浏览器不原生支持，转为 JPEG 传输。
     # 注意 .heif 必须走同一分支：此前只判 "image/heic"，.heif 被原样返回，
     # 浏览器直接打不开（列表里显示成裂图）。
@@ -273,15 +336,15 @@ def stream_file(file_id: int):
                 rgb_img.close()
             return Response(content=buf.read(), media_type="image/jpeg",
                             headers={
-                                "Content-Disposition": f"inline; filename*=UTF-8''{quote(f.filename + '.jpg')}",
+                                "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename + '.jpg')}",
                                 "Cache-Control": "private, max-age=3600",
                             })
         except Exception as e:
-            logger.error(f"HEIC 转换失败 {f.path}: {e}", exc_info=True)
+            logger.error(f"HEIC 转换失败 {path}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail="内部服务器错误")
     # 媒体流必须 inline：Starlette 的 FileResponse 传 filename 默认发
     # `Content-Disposition: attachment`，iOS Safari 等会把它当下载而不是播放。
     return FileResponse(str(path), media_type=media_type,
-                        filename=f.filename,
+                        filename=filename,
                         content_disposition_type="inline",
                         headers={"Cache-Control": "private, max-age=3600"})
