@@ -961,7 +961,28 @@ const UnitFilesPage = {
 
 /* ========== Preview Page ========== */
 /* 浏览器通常无法原生解码的容器：命中后走服务端按需转码（MKV/AVI 等）。 */
-const UNSUPPORTED_VIDEO_EXTS = ['mkv', 'avi', 'flv', 'ts', 'wmv', 'rmvb', 'rm'];
+const UNSUPPORTED_VIDEO_EXTS = [
+  'mkv', 'avi', 'flv', 'ts', 'm2ts', 'vob', 'mpg', 'mpeg', 'wmv', 'asf', 'rmvb', 'rm', 'ogv',
+];
+let _webmSupported = null;
+function _browserSupportsWebm() {
+  if (_webmSupported !== null) return _webmSupported;
+  try {
+    const v = document.createElement('video');
+    _webmSupported = !!(v && v.canPlayType && (
+      v.canPlayType('video/webm; codecs="vp9"') || v.canPlayType('video/webm; codecs="vp8"')
+    ));
+  } catch (e) {
+    _webmSupported = false;
+  }
+  return _webmSupported;
+}
+function _isUnsupportedVideoExt(ext) {
+  if (!ext) return false;
+  if (UNSUPPORTED_VIDEO_EXTS.includes(ext)) return true;
+  if (ext === 'webm') return !_browserSupportsWebm();
+  return false;
+}
 const PreviewPage = {
   template: `
     <div class="preview-overlay" :class="{ 'can-rotate': pageFullscreen && landscapeVideo }"
@@ -1064,10 +1085,10 @@ const PreviewPage = {
               <div class="progress-seek-hint" v-if="seeking" :style="{ left: seekHintPct + '%' }">{{ fmtTime(seekHintTime) }}</div>
             </div>
             <span class="time dur">{{ fmtTime(duration) }}</span>
-            <button class="ctrl-btn" @click.stop="toggleQualityMenu" title="播放画质">
+            <button class="ctrl-btn ctrl-btn-text" @click.stop="toggleQualityMenu" title="播放画质">
               <span class="speed-text">{{ qualityLabel }}</span>
             </button>
-            <button class="ctrl-btn" @click.stop="toggleSpeedMenu">
+            <button class="ctrl-btn ctrl-btn-text" @click.stop="toggleSpeedMenu">
               <span class="speed-text">{{ playbackRate }}x</span>
             </button>
             <button class="ctrl-btn" :aria-label="fullscreenActive ? '退出全屏' : '全屏'" @click="toggleFullscreen">
@@ -1128,7 +1149,7 @@ const PreviewPage = {
     formatWarning() {
       const ext = this.videoExt;
       if (this.videoTranscoded) return '';
-      if (!ext || !UNSUPPORTED_VIDEO_EXTS.includes(ext)) return '';
+      if (!ext || !_isUnsupportedVideoExt(ext)) return '';
       return '该格式（.' + ext + '）浏览器无法直接播放，正在转码为 MP4。';
     },
     videoExt() {
@@ -1358,7 +1379,7 @@ const PreviewPage = {
       this.transcodeProgress = 0;
       this.transcodeMessage = '';
       if (this.mediaType !== 'video') return;
-      const unsupported = UNSUPPORTED_VIDEO_EXTS.includes(this.videoExt);
+      const unsupported = _isUnsupportedVideoExt(this.videoExt);
       const target = Number(this.transcodeQuality) || 0;
       // 原生容器 + 原画：直接播原文件（不要为了切画质把 mp4 白转一遍）；
       // 只有容器不支持，或用户明确要更低画质时才走转码。
@@ -1473,10 +1494,18 @@ const PreviewPage = {
           // 网络瞬断不终止轮询；连续失败由用户重试。
         }
       };
-      tick();
-      this.transcodeTimer = setInterval(tick, 1000);
+      this._transcodeDelayTimer = setTimeout(() => {
+        this._transcodeDelayTimer = null;
+        if (!this.transcoding) return;
+        tick();
+        this.transcodeTimer = setInterval(tick, 1000);
+      }, 200);
     },
     _stopTranscodePoll() {
+      if (this._transcodeDelayTimer) {
+        clearTimeout(this._transcodeDelayTimer);
+        this._transcodeDelayTimer = null;
+      }
       if (this.transcodeTimer) {
         clearInterval(this.transcodeTimer);
         this.transcodeTimer = null;
@@ -1570,24 +1599,30 @@ const PreviewPage = {
         if (this.gestureSide === 'right') {
           this.videoEl.playbackRate = 2;         // 2x 快进
         } else {
-          // 左侧：暂停 + rAF 连续倒放（替代 setInterval 0.5s 步进，报告 §4 优化3）
+          // 左侧：暂停 + 节流步进倒放（iOS AVPlayer seek 异步，高频改 currentTime 会卡死画面）
           this._lpWasPlaying = !this.videoEl.paused;
           this.videoEl.pause();
-          let last = performance.now();
-          const step = (t) => {
-            const dt = (t - last) / 1000; last = t;
-            if (this.videoEl) {
-              this.videoEl.currentTime = Math.max(0, this.videoEl.currentTime - dt * 2);
-              if (this.videoEl.currentTime > 0) this._scrubRAF = requestAnimationFrame(step);
+          if (this._scrubTimer) { clearInterval(this._scrubTimer); this._scrubTimer = 0; }
+          const stepBack = () => {
+            const v = this.videoEl;
+            if (!v || v.seeking) return;
+            const nextTime = Math.max(0, v.currentTime - 0.36);
+            if (typeof v.fastSeek === 'function') v.fastSeek(nextTime);
+            else v.currentTime = nextTime;
+            if (nextTime <= 0 && this._scrubTimer) {
+              clearInterval(this._scrubTimer);
+              this._scrubTimer = 0;
             }
           };
-          this._scrubRAF = requestAnimationFrame(step);
+          stepBack();
+          this._scrubTimer = setInterval(stepBack, 180);
         }
       }
     },
     _onLongPressCancel() { this._endLongPress(); this._lpActive = false; }, // 长按转滑动
     _endLongPress() {
       if (this._scrubRAF) { cancelAnimationFrame(this._scrubRAF); this._scrubRAF = 0; }
+      if (this._scrubTimer) { clearInterval(this._scrubTimer); this._scrubTimer = 0; }
       if (this.videoEl) this.videoEl.playbackRate = this.playbackRate;
       if (this._lpWasPlaying && this.videoEl && this.videoEl.paused) this.videoEl.play().catch(() => {});
       this._lpWasPlaying = false;
@@ -1903,35 +1938,68 @@ const PreviewPage = {
     },
     /* ---- Seek ---- */
     getSeekBar() { return this.$el ? this.$el.querySelector('.progress-wrap') : null; },
-    seekAt(point) {
-      if (!this.videoEl || !this.duration) return;
+    _commitBarSeek(target) {
+      if (!this.videoEl) return;
+      this.videoEl.currentTime = target;
+      this._barSeekLast = performance.now();
+      this._barSeekPending = null;
+    },
+    _flushBarSeek() {
+      if (this._barSeekTimer) { clearTimeout(this._barSeekTimer); this._barSeekTimer = 0; }
+      if (this._barSeekPending != null && this.videoEl) {
+        this._commitBarSeek(this._barSeekPending);
+      }
+    },
+    seekAt(point, commitNow = true) {
+      const dur = this.duration || (this.videoEl && isFinite(this.videoEl.duration) ? this.videoEl.duration : 0);
+      if (!this.videoEl || !dur) return;
       const bar = this.getSeekBar();
       if (!bar) return;
       const rect = bar.getBoundingClientRect();
       const fraction = this.isRotatedFullscreen()
         ? (point.clientY - rect.top) / rect.height : (point.clientX - rect.left) / rect.width;
       const pct = Math.max(0, Math.min(1, fraction));
-      this.videoEl.currentTime = pct * this.duration;
+      const target = pct * dur;
       this.progressPct = pct * 100;
       this.seekHintPct = pct * 100;
-      this.seekHintTime = pct * this.duration;
+      this.seekHintTime = target;
+      if (commitNow) {
+        if (this._barSeekTimer) { clearTimeout(this._barSeekTimer); this._barSeekTimer = 0; }
+        this._commitBarSeek(target);
+        return;
+      }
+      const T = G_TOKENS;
+      const now = performance.now();
+      const elapsed = now - (this._barSeekLast || 0);
+      if (elapsed >= T.SEEK_THROTTLE) {
+        this._commitBarSeek(target);
+      } else {
+        this._barSeekPending = target;
+        if (!this._barSeekTimer) {
+          this._barSeekTimer = setTimeout(() => {
+            this._barSeekTimer = 0;
+            if (this._barSeekPending != null) this._commitBarSeek(this._barSeekPending);
+          }, Math.max(16, T.SEEK_THROTTLE - elapsed));
+        }
+      }
     },
-    onSeek(e) { this.seekAt(e); },
+    onSeek(e) { this.seekAt(e, true); },
     onSeekStart(e) {
       this.seeking = true;
-      this.seekAt(e.changedTouches?.[0] || e);
+      this.seekAt(e.changedTouches?.[0] || e, true);
     },
     onSeekMove(e) {
       if (!this.seeking) return;
-      this.seekAt(e.changedTouches?.[0] || e);
+      this.seekAt(e.changedTouches?.[0] || e, false);
     },
-    onSeekEnd() { this.seeking = false; this.startHideTimer(); },
+    onSeekEnd() { this._flushBarSeek(); this.seeking = false; this.startHideTimer(); },
     /* ---- Mouse drag (desktop) ---- */
     onSeekMouseDown(e) {
       this.seeking = true;
-      this.seekAt(e);
-      const onMove = (ev) => { ev.preventDefault(); if (this.seeking) this.seekAt(ev); };
+      this.seekAt(e, true);
+      const onMove = (ev) => { ev.preventDefault(); if (this.seeking) this.seekAt(ev, false); };
       const onUp = () => {
+        this._flushBarSeek();
         this.seeking = false; this.startHideTimer();
         document.removeEventListener('mousemove', onMove);
         document.removeEventListener('mouseup', onUp);
@@ -1952,7 +2020,10 @@ const PreviewPage = {
       this.mediaType = file.media_type || 'image';
       this.landscapeVideo = false;
       if (this.mediaType !== 'video') this.pageFullscreen = false;
-      this.streamUrl = mediaUrl(this.serverUrl, '/api/files/' + file.id + '/stream');
+      const extMatch = /\.([a-z0-9]+)(?:\?.*)?$/i.exec(this.filename || '');
+      const nextExt = extMatch ? extMatch[1].toLowerCase() : '';
+      const skipRaw = this.mediaType === 'video' && _isUnsupportedVideoExt(nextExt);
+      this.streamUrl = skipRaw ? '' : mediaUrl(this.serverUrl, '/api/files/' + file.id + '/stream');
       this.posterUrl = mediaUrl(this.serverUrl, '/api/files/' + file.id + '/thumbnail');
       // Reset zoom and video state when switching
       this._resetZoom();
@@ -2067,7 +2138,8 @@ const PreviewPage = {
       if (known && String(known.id) === String(id)) {
         this.filename = known.filename || '';
         this.mediaType = known.media_type || 'image';
-        this.streamUrl = mediaUrl(this.serverUrl, '/api/files/' + id + '/stream');
+        const skipRaw = this.mediaType === 'video' && _isUnsupportedVideoExt(this.videoExt);
+        this.streamUrl = skipRaw ? '' : mediaUrl(this.serverUrl, '/api/files/' + id + '/stream');
         this.posterUrl = mediaUrl(this.serverUrl, '/api/files/' + id + '/thumbnail');
       }
       // 画质默认值来自设置；与文件详情并行取，避免多一个 RTT
@@ -2077,7 +2149,8 @@ const PreviewPage = {
       ]);
       this.filename = data.filename || this.filename;
       this.mediaType = data.media_type || this.mediaType || 'image';
-      this.streamUrl = mediaUrl(this.serverUrl, '/api/files/' + id + '/stream');
+      const skipRaw = this.mediaType === 'video' && _isUnsupportedVideoExt(this.videoExt);
+      this.streamUrl = skipRaw ? '' : mediaUrl(this.serverUrl, '/api/files/' + id + '/stream');
       this.posterUrl = mediaUrl(this.serverUrl, '/api/files/' + id + '/thumbnail');
       this._prepareVideoSource();
       // 如果 fileIndex 没设置，从 fileList 中查找匹配
@@ -2105,6 +2178,8 @@ const PreviewPage = {
     if (this.hideTimer) clearTimeout(this.hideTimer);
     this._stopTranscodePoll();
     if (this._scrubRAF) cancelAnimationFrame(this._scrubRAF);
+    if (this._scrubTimer) clearInterval(this._scrubTimer);
+    if (this._barSeekTimer) clearTimeout(this._barSeekTimer);
     if (this._seek && this._seek.commitTimer) clearTimeout(this._seek.commitTimer);
     if (this.navigateFeedbackTimer) clearTimeout(this.navigateFeedbackTimer);
     if (this._seekHandlers) {

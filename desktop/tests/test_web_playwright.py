@@ -940,6 +940,95 @@ def test_preview_quality_menu(page):
         page.wait_for_load_state("networkidle")
 
 
+def test_preview_ios_and_seek_optimizations(page):
+    """iOS 适配细节、不兼容格式免发原流以及进度条拖拽节流验证。"""
+    section("Web 测试 6e: iOS 适配与起流/拖拽节流")
+    web_dir = Path(__file__).resolve().parents[2] / "web"
+    html_text = (web_dir / "index.html").read_text(encoding="utf-8")
+    css_text = (web_dir / "style.css").read_text(encoding="utf-8")
+    check("index.html 包含 apple-touch-icon", "apple-touch-icon" in html_text)
+    check("style.css 包含 can-rotate 的 100vh 回退",
+          "height: 100vh;" in css_text and ".preview-overlay.can-rotate" in css_text)
+    check("style.css 包含 .ctrl-btn-text 类选择器", ".ctrl-btn-text" in css_text)
+    check("style.css 气泡与菜单均带 -webkit-backdrop-filter",
+          css_text.count("-webkit-backdrop-filter") >= 4)
+
+    # 1) 打开 .mkv 不应先发无效 /api/files/{fid}/stream 请求
+    _uid_mkv, fid_mkv, _path_mkv = _seed_preview_video("免原流测试", ".mkv", duration=0.8)
+    raw_stream_reqs = []
+
+    def _on_req(req):
+        if f"/api/files/{fid_mkv}/stream" in req.url:
+            raw_stream_reqs.append(req.url)
+
+    page.on("request", _on_req)
+    try:
+        page.goto(f"http://127.0.0.1:{_PORT}/#/preview/{fid_mkv}")
+        page.locator(".preview-overlay").wait_for(state="visible", timeout=8000)
+        page.wait_for_function(
+            """() => {
+                const v = document.querySelector('.preview-content video');
+                return !!(v && v.src && v.src.indexOf('/api/transcode/stream') >= 0);
+            }""",
+            timeout=90000,
+        )
+        check(f"MKV 进预览免发无效原流请求（实测 {len(raw_stream_reqs)} 次）",
+              len(raw_stream_reqs) == 0)
+    finally:
+        page.remove_listener("request", _on_req)
+
+    # 2) MP4 进度条快速拖动 8 步，验证 currentTime 写入受节流控制且松手准确落位
+    page.goto(f"http://127.0.0.1:{_PORT}/#/units")
+    page.wait_for_load_state("networkidle")
+    _uid_mp4, fid_mp4, _path_mp4 = _seed_preview_video("拖拽节流测试", ".mp4", duration=6.0)
+    page.goto(f"http://127.0.0.1:{_PORT}/#/preview/{fid_mp4}")
+    page.locator(".preview-overlay").wait_for(state="visible", timeout=8000)
+    page.wait_for_function("(() => { const v = document.querySelector('.preview-content video'); return !!(v && v.readyState >= 1 && v.duration > 1); })()")
+
+    check("画质与倍速按钮带 ctrl-btn-text 类名",
+          page.locator(".controls-bar .ctrl-btn.ctrl-btn-text").count() == 2)
+
+    page.evaluate("""() => {
+        const v = document.querySelector('.preview-content video');
+        const protoDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        window.__seekAssignCount = 0;
+        Object.defineProperty(v, 'currentTime', {
+            configurable: true,
+            get() { return protoDesc.get.call(this); },
+            set(val) {
+                window.__seekAssignCount += 1;
+                return protoDesc.set.call(this, val);
+            }
+        });
+    }""")
+
+    bar = page.locator(".progress-wrap").bounding_box()
+    start_x = bar["x"] + bar["width"] * 0.1
+    end_x = bar["x"] + bar["width"] * 0.8
+    cy = bar["y"] + bar["height"] / 2
+    page.mouse.move(start_x, cy)
+    page.mouse.down()
+    assign_after_down = page.evaluate("window.__seekAssignCount")
+    for step in range(1, 9):
+        page.mouse.move(start_x + (end_x - start_x) * step / 8, cy)
+        page.wait_for_timeout(15)
+    assign_during_drag = page.evaluate("window.__seekAssignCount") - assign_after_down
+    page.mouse.up()
+    page.wait_for_timeout(50)
+    final_ratio = page.evaluate("""() => {
+        const v = document.querySelector('.preview-content video');
+        return v.duration ? (v.currentTime / v.duration) : 0;
+    }""")
+    check(f"进度条拖动 8 次过程中 currentTime 写入被节流（≤3 次，实测 {assign_during_drag} 次）",
+          assign_during_drag <= 3)
+    check("按下进度条立即触发首次定位", assign_after_down >= 1)
+    check(f"松手后视频进度准确落在目标 80% 附近（实测 {final_ratio:.2f}）",
+          abs(final_ratio - 0.8) < 0.1)
+
+    page.goto(f"http://127.0.0.1:{_PORT}/#/units")
+    page.wait_for_load_state("networkidle")
+
+
 def test_preview_scroll_restore(page):
     """验证从预览返回后文件列表滚动位置恢复。"""
     section("Web 测试 6: 预览返回滚动位置")
@@ -3056,6 +3145,7 @@ def main():
             page.wait_for_load_state("networkidle")
             test_preview_auto_transcode(page)
             test_preview_quality_menu(page)
+            test_preview_ios_and_seek_optimizations(page)
 
             # 重新加载使 localStorage 生效（绕过 PIN 页）
             page.goto(f"http://127.0.0.1:{_PORT}/#/units")

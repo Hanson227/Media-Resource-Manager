@@ -453,6 +453,7 @@ body {
 .preview-frame { position: absolute; inset: 0; }
 @media (orientation: portrait) {
   .preview-overlay.can-rotate {
+    height: 100vh;
     height: 100dvh; bottom: auto; overflow: hidden;
     --preview-top: env(safe-area-inset-right, 0px);
     --preview-bottom: env(safe-area-inset-left, 0px);
@@ -555,7 +556,7 @@ body {
 .gesture-feedback .bubble {
   display: flex; flex-direction: column; align-items: center;
   gap: var(--space-1);
-  background: rgba(0,0,0,.55); backdrop-filter: blur(8px);
+  background: rgba(0,0,0,.55); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
   padding: var(--space-4) var(--space-6); border-radius: 16px;
   border: 1px solid rgba(255,255,255,.08);
   opacity: 0; transform: scale(.92);
@@ -591,6 +592,7 @@ body {
   transition: background .15s;
 }
 .ctrl-btn:hover { background: rgba(255,255,255,.1); }
+.ctrl-btn-text,
 .ctrl-btn:has(.speed-text) { width: 44px; }
 .ctrl-btn .speed-text {
   font-size: 11px; font-weight: 700; line-height: 16px; padding: 1px 3px;
@@ -648,7 +650,7 @@ body {
   right: calc(var(--space-4) + var(--preview-right));
   background: rgba(30,30,30,.95); border-radius: var(--radius-md);
   padding: var(--space-1); display: flex; gap: 2px;
-  backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.1);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.1);
 }
 .speed-menu button {
   background: none; border: none; color: rgba(255,255,255,.6);
@@ -667,7 +669,7 @@ body {
 
 /* ========== Image Navigation ========== */
 .image-nav-hint {
-  position: absolute; bottom: 32px; left: 50%; transform: translateX(-50%);
+  position: absolute; bottom: calc(32px + var(--preview-bottom)); left: 50%; transform: translateX(-50%);
   z-index: 9; display: flex; align-items: center; gap: var(--space-3);
   background: rgba(0,0,0,.5); border-radius: 20px;
   padding: var(--space-2) var(--space-4); color: #fff; font-size: 12px;
