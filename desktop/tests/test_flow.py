@@ -9183,6 +9183,83 @@ def test_watcher_ignores_pure_reads_and_batches_ui():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_messages_delete_read_and_physical_dismiss():
+    """测试 52: 消息物理删除、get_all_messages 过滤 is_dismissed、DELETE /api/messages/read 与桌面端删除已读。"""
+    section("测试 52: 消息删除已读与物理删除")
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from app.api.server import create_app
+    from app.db.models import Message
+    from app.services.message_center import MessageCenter
+    from app.ui.dialogs.message_center import MessageCenterDialog
+
+    QApplication.instance() or QApplication([])
+
+    created_ids = []
+    try:
+        m_unread = MessageCenter.create_info("未读消息A", "保留")
+        m_read = MessageCenter.create_info("已读消息B", "应被删除")
+        m_dismissed = MessageCenter.create_info("历史忽略C", "不应再显示")
+        assert m_unread and m_read and m_dismissed
+        created_ids.extend([m_unread.id, m_read.id, m_dismissed.id])
+
+        with DatabaseManager.session() as session:
+            q.mark_message_read(session, m_read.id)
+            session.query(Message).filter(Message.id == m_dismissed.id).update(
+                {"is_dismissed": True}
+            )
+
+        client = TestClient(create_app(AppConfig()))
+        r_list = client.get("/api/messages")
+        listed_ids = {m["id"] for m in r_list.json().get("messages", [])}
+        check("MSG-1: get_all_messages 不再返回 is_dismissed 消息",
+              m_dismissed.id not in listed_ids and m_unread.id in listed_ids)
+
+        # 单条物理删除
+        m_single = MessageCenter.create_info("单条待删D", "body")
+        assert m_single
+        created_ids.append(m_single.id)
+        r_del_one = client.delete(f"/api/messages/{m_single.id}")
+        check("MSG-2: DELETE /api/messages/{id} 返回 200", r_del_one.status_code == 200)
+        with DatabaseManager.session() as session:
+            exists_after = session.query(Message).filter(Message.id == m_single.id).first()
+        check("MSG-3: 单条删除为物理删除，库中已不存在", exists_after is None)
+
+        # 删除全部已读
+        r_del_read = client.delete("/api/messages/read")
+        check("MSG-4: DELETE /api/messages/read 返回 200", r_del_read.status_code == 200)
+        check("MSG-5: deleted >= 2（含已读与历史残留）", r_del_read.json().get("deleted", 0) >= 2)
+        with DatabaseManager.session() as session:
+            rem_read = session.query(Message).filter(Message.id == m_read.id).first()
+            rem_dismiss = session.query(Message).filter(Message.id == m_dismissed.id).first()
+            rem_unread = session.query(Message).filter(Message.id == m_unread.id).first()
+        check("MSG-6: 已读与历史忽略均已物理清理", rem_read is None and rem_dismiss is None)
+        check("MSG-7: 未读消息保留完好", rem_unread is not None)
+
+        # 桌面端 MessageCenterDialog「删除已读」按钮与「删除选中」
+        m_read_ui = MessageCenter.create_info("桌面待删已读", "body")
+        assert m_read_ui
+        created_ids.append(m_read_ui.id)
+        MessageCenter.mark_read(m_read_ui.id)
+
+        dlg = MessageCenterDialog()
+        try:
+            dlg._unread_check.setChecked(False)
+            del_read_btns = [b for b in dlg.findChildren(QPushButton) if b.text() == "删除已读"]
+            check("MSG-8: 桌面端消息中心包含「删除已读」按钮", len(del_read_btns) == 1)
+            if del_read_btns:
+                del_read_btns[0].click()
+            with DatabaseManager.session() as session:
+                check("MSG-9: 桌面端点击删除已读后库中已清理",
+                      session.query(Message).filter(Message.id == m_read_ui.id).first() is None)
+        finally:
+            dlg.close()
+    finally:
+        with DatabaseManager.session() as session:
+            session.query(Message).filter(Message.id.in_(created_ids)).delete(
+                synchronize_session=False
+            )
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9357,6 +9434,7 @@ def main():
         test_tags_and_messages_validation()
         test_stream_range_cache_and_invalidation()
         test_watcher_ignores_pure_reads_and_batches_ui()
+        test_messages_delete_read_and_physical_dismiss()
 
     finally:
         # 清理数据库连接

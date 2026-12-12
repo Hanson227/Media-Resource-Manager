@@ -78,7 +78,11 @@ class MessageCenterDialog(QDialog):
         mark_all_btn.clicked.connect(self._mark_all_read)
         toolbar.addWidget(mark_all_btn)
 
-        dismiss_btn = QPushButton("忽略选中")
+        delete_read_btn = QPushButton("删除已读")
+        delete_read_btn.clicked.connect(self._delete_read)
+        toolbar.addWidget(delete_read_btn)
+
+        dismiss_btn = QPushButton("删除选中")
         dismiss_btn.clicked.connect(self._dismiss_selected)
         toolbar.addWidget(dismiss_btn)
 
@@ -162,8 +166,16 @@ class MessageCenterDialog(QDialog):
 
         # 自动标记为已读
         if not msg["is_read"]:
-            MessageCenter.mark_read(msg["id"])
-            msg["is_read"] = True
+            if MessageCenter.mark_read(msg["id"]):
+                msg["is_read"] = True
+                item = self._msg_list.item(row)
+                if item is not None:
+                    item.setText(f"  {msg['title']}")
+                unread_count = MessageCenter.get_unread_count()
+                self._status_label.setText(
+                    f"共 {len(self._messages)} 条消息，{unread_count} 条未读"
+                )
+                self.messages_updated.emit()
 
     @Slot()
     def _mark_all_read(self) -> None:
@@ -173,13 +185,23 @@ class MessageCenterDialog(QDialog):
         self.messages_updated.emit()
 
     @Slot()
+    def _delete_read(self) -> None:
+        """删除所有已读消息。"""
+        deleted = MessageCenter.delete_read()
+        if deleted > 0:
+            self._detail_browser.clear()
+            self._load_messages()
+            self.messages_updated.emit()
+
+    @Slot()
     def _dismiss_selected(self) -> None:
-        """忽略选中的消息。"""
+        """删除选中的消息。"""
         current_row = self._msg_list.currentRow()
         if current_row < 0 or current_row >= len(self._messages):
             return
 
         msg = self._messages[current_row]
         if MessageCenter.dismiss(msg["id"]):
+            self._detail_browser.clear()
             self._load_messages()
             self.messages_updated.emit()

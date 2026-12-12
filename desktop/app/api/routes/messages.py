@@ -7,7 +7,9 @@ import logging
 
 from fastapi import APIRouter, Query, HTTPException
 
-from app.api.schemas import MessageItem, MessageListResponse, StatusResponse
+from app.api.schemas import (
+    DeleteReadMessagesResponse, MessageItem, MessageListResponse, StatusResponse,
+)
 from app.db.engine import DatabaseManager
 from app.db import queries as q
 
@@ -83,14 +85,30 @@ def mark_all_read():
         raise HTTPException(status_code=500, detail="内部服务器错误")
 
 
+@router.delete("/read", response_model=DeleteReadMessagesResponse)
+def delete_read_messages():
+    """删除全部已读消息（物理清理，含历史已忽略残留）。"""
+    try:
+        with DatabaseManager.session() as session:
+            deleted = q.delete_read_messages(session)
+            return DeleteReadMessagesResponse(
+                success=True,
+                deleted=deleted,
+                message=f"已删除 {deleted} 条已读消息",
+            )
+    except Exception as e:
+        logger.error(f"操作失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
+
+
 @router.delete("/{msg_id}", response_model=StatusResponse)
 def dismiss_message(msg_id: int):
-    """忽略/关闭一条消息。"""
+    """删除一条消息。"""
     try:
         with DatabaseManager.session() as session:
             if not q.dismiss_message(session, msg_id):
                 raise HTTPException(status_code=404, detail=f"消息不存在: {msg_id}")
-            return StatusResponse(success=True, message=f"消息 {msg_id} 已忽略")
+            return StatusResponse(success=True, message=f"消息 {msg_id} 已删除")
     except HTTPException:
         raise
     except Exception as e:

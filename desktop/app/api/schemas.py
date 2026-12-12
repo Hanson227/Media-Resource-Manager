@@ -257,6 +257,11 @@ class MessageListResponse(BaseModel):
     unread_count: int = 0
 
 
+class DeleteReadMessagesResponse(StatusResponse):
+    """清理已读消息响应。"""
+    deleted: int = 0
+
+
 # ============================================================
 # 扫描相关
 # ============================================================

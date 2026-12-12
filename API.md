@@ -742,13 +742,21 @@ POST /api/messages/{msg_id}/read
 POST /api/messages/read-all
 ```
 
-#### 关闭消息
+#### 删除全部已读消息
+
+```
+DELETE /api/messages/read
+```
+
+物理清理全部已读消息（含历史残留已忽略消息），返回 `{ "success": true, "deleted": N, "message": "..." }`。
+
+#### 删除指定消息
 
 ```
 DELETE /api/messages/{msg_id}
 ```
 
-`msg_id` 不存在时返回 `404`。
+物理删除指定消息；`msg_id` 不存在时返回 `404`。
 
 ### 3.5 系统
 

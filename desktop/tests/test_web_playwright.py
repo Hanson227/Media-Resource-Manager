@@ -2518,6 +2518,80 @@ def test_messages_mark_all_read(page):
             q.mark_all_messages_read(session)
 
 
+def test_messages_filter_and_delete(page):
+    """Web 测试 17b: 消息页「全部 / 未读」切换、单条删除与「删除已读」。"""
+    section("Web 测试 17b: 消息筛选、单条删除与删除已读")
+    import requests
+    from app.db import queries as q
+    from app.db.models import Message
+    from app.services.message_center import MessageCenter
+
+    with DatabaseManager.session() as session:
+        session.query(Message).delete(synchronize_session=False)
+
+    created = []
+    m_read1 = MessageCenter.create_info("已读消息-1", "read1")
+    m_read2 = MessageCenter.create_info("已读消息-2", "read2")
+    m_unread1 = MessageCenter.create_info("未读消息-1", "unread1")
+    m_unread2 = MessageCenter.create_info("未读消息-2", "unread2")
+    for m in (m_read1, m_read2, m_unread1, m_unread2):
+        if m:
+            created.append(m.id)
+    with DatabaseManager.session() as session:
+        if m_read1:
+            q.mark_message_read(session, m_read1.id)
+        if m_read2:
+            q.mark_message_read(session, m_read2.id)
+
+    try:
+        page.goto(f"http://127.0.0.1:{_PORT}/#/messages")
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        page.locator(".msg-item").first.wait_for(state="attached", timeout=5000)
+
+        check("全部视图展示 4 条消息", page.locator(".msg-item").count() == 4)
+        check("工具条存在「删除已读」按钮且可用",
+              page.locator(".msg-bar .msg-delete-read").count() == 1
+              and page.locator(".msg-bar .msg-delete-read").is_enabled())
+
+        # 切换到「未读」筛选
+        page.locator(".msg-bar .msg-filter-btn", has_text="未读").click()
+        page.wait_for_timeout(150)
+        check("「未读」筛选只显示 2 条消息", page.locator(".msg-item").count() == 2)
+
+        # 单条删除（删掉 1 条未读）
+        page.locator(".msg-item .msg-del-btn").first.click()
+        page.wait_for_timeout(500)
+        check("单条删除后未读剩 1 条", page.locator(".msg-item").count() == 1)
+
+        # 切回「全部」，应剩 3 条（2 已读 + 1 未读）
+        page.locator(".msg-bar .msg-filter-btn", has_text="全部").click()
+        page.wait_for_timeout(150)
+        check("切回「全部」共剩 3 条", page.locator(".msg-item").count() == 3)
+
+        # 点「删除已读」
+        page.locator(".msg-bar .msg-delete-read").click()
+        page.wait_for_timeout(600)
+        check("删除已读后只剩 1 条未读", page.locator(".msg-item").count() == 1)
+        check("没有已读消息时「删除已读」禁用",
+              not page.locator(".msg-bar .msg-delete-read").is_enabled())
+
+        # 刷新页面持久化验证
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        page.locator(".msg-item").first.wait_for(state="attached", timeout=5000)
+        check("刷新后仍只剩 1 条未读且不反弹", page.locator(".msg-item").count() == 1)
+        unread = requests.get(
+            f"http://127.0.0.1:{_PORT}/api/messages/unread-count", timeout=5
+        ).json().get("unread_count")
+        check(f"服务端未读数为 1 (实测 {unread})", unread == 1)
+    finally:
+        with DatabaseManager.session() as session:
+            session.query(Message).filter(Message.id.in_(created)).delete(
+                synchronize_session=False
+            )
+
+
 def test_units_search(page):
     """Web 测试 18: 单元列表搜索（文件夹太多，靠滚动找不到）。
 
@@ -3214,8 +3288,9 @@ def main():
             test_heic_page_scan_and_convert(page)
             test_heic_progress_survives_navigation(page)
 
-            # 消息一键已读 / 单元搜索
+            # 消息一键已读 / 筛选与删除 / 单元搜索
             test_messages_mark_all_read(page)
+            test_messages_filter_and_delete(page)
 
             page.goto(f"http://127.0.0.1:{_PORT}/#/units")
             page.wait_for_load_state("networkidle")

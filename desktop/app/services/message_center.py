@@ -14,7 +14,7 @@ from app.db.engine import DatabaseManager
 from app.db.queries import (
     create_message, get_unread_messages, get_all_messages,
     mark_message_read, mark_all_messages_read, dismiss_message,
-    get_unread_message_count,
+    delete_read_messages, get_unread_message_count,
 )
 from app.db.models import Message
 
@@ -289,11 +289,20 @@ class MessageCenter:
 
     @staticmethod
     def dismiss(msg_id: int) -> bool:
-        """忽略一条消息。"""
+        """删除一条消息。"""
         try:
             with DatabaseManager.session() as session:
-                dismiss_message(session, msg_id)
-            return True
+                return dismiss_message(session, msg_id)
         except Exception as e:
-            logger.error(f"忽略消息失败: {e}")
+            logger.error(f"删除消息失败: {e}")
             return False
+
+    @staticmethod
+    def delete_read() -> int:
+        """删除所有已读消息，返回删除条数。"""
+        try:
+            with DatabaseManager.session() as session:
+                return delete_read_messages(session)
+        except Exception as e:
+            logger.error(f"删除已读消息失败: {e}")
+            return 0

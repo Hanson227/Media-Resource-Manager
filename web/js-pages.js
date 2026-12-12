@@ -3697,15 +3697,31 @@ const MessagesPage = {
       </template>
       <template v-else>
         <div class="msg-bar">
-          <span class="count">{{ unreadCount }} 条未读 / 共 {{ messages.length }} 条</span>
+          <div class="msg-filters">
+            <button class="sort-btn msg-filter-btn" :class="{ active: filterMode === 'all' }"
+              @click="filterMode = 'all'">全部 ({{ messages.length }})</button>
+            <button class="sort-btn msg-filter-btn" :class="{ active: filterMode === 'unread' }"
+              @click="filterMode = 'unread'">未读 ({{ unreadCount }})</button>
+          </div>
           <span class="spacer"></span>
-          <button class="sort-btn msg-read-all" :disabled="unreadCount === 0"
-            :title="unreadCount === 0 ? '没有未读消息' : '把全部消息标记为已读'"
-            @click="markAllRead">
-            <span class="mdi mdi-email-open-outline"></span> 全部已读
-          </button>
+          <div class="msg-actions">
+            <button class="sort-btn msg-read-all" :disabled="unreadCount === 0"
+              :title="unreadCount === 0 ? '没有未读消息' : '把全部消息标记为已读'"
+              @click="markAllRead">
+              <span class="mdi mdi-email-open-outline"></span> 全部已读
+            </button>
+            <button class="sort-btn msg-delete-read" :disabled="readCount === 0 || deletingRead"
+              :title="readCount === 0 ? '没有已读消息' : '删除所有已读消息'"
+              @click="deleteReadMessages">
+              <span class="mdi mdi-delete-sweep-outline"></span> 删除已读
+            </button>
+          </div>
         </div>
-        <div v-for="m in messages" :key="m.id"
+        <div v-if="filteredMessages.length === 0" class="empty-state">
+          <span class="mdi mdi-email-check-outline"></span>
+          <p>暂无未读消息</p>
+        </div>
+        <div v-for="m in filteredMessages" :key="m.id"
           class="msg-item" :class="{ unread: !m.is_read }"
           @click="markRead(m)">
           <span class="mdi" :class="iconFor(m.msg_type)" :style="{color: colorFor(m.msg_type)}"></span>
@@ -3713,16 +3729,28 @@ const MessagesPage = {
             <h4>{{ m.title }}</h4>
             <p>{{ m.body }}</p>
           </div>
-          <div class="msg-time">{{ timeAgo(m.created_at) }}</div>
+          <div class="msg-meta">
+            <div class="msg-time">{{ timeAgo(m.created_at) }}</div>
+            <button class="msg-del-btn" title="删除消息" aria-label="删除消息"
+              @click.stop="deleteOne(m)">
+              <span class="mdi mdi-close"></span>
+            </button>
+          </div>
         </div>
       </template>
     </div>
   `,
   props: ['serverUrl'],
   emits: ['loading', 'unread'],
-  data() { return { loading: true, messages: [] };},
+  data() { return { loading: true, messages: [], filterMode: 'all', deletingRead: false }; },
   computed: {
     unreadCount() { return this.messages.filter(m => !m.is_read).length; },
+    readCount() { return this.messages.filter(m => m.is_read).length; },
+    filteredMessages() {
+      return this.filterMode === 'unread'
+        ? this.messages.filter(m => !m.is_read)
+        : this.messages;
+    },
   },
   methods: {
     iconFor(t) {
@@ -3766,6 +3794,28 @@ const MessagesPage = {
         this.$emit('unread', 0);          // 顶栏/底栏角标同步清零
       } catch (e) {
         alert('标记失败：' + e.message);
+      }
+    },
+    async deleteReadMessages() {
+      if (this.readCount === 0 || this.deletingRead) return;
+      this.deletingRead = true;
+      try {
+        await api(this.serverUrl, '/api/messages/read', { method: 'DELETE' });
+        this.messages = this.messages.filter(m => !m.is_read);
+        this.$emit('unread', this.unreadCount);
+      } catch (e) {
+        alert('删除失败：' + e.message);
+      } finally {
+        this.deletingRead = false;
+      }
+    },
+    async deleteOne(m) {
+      try {
+        await api(this.serverUrl, '/api/messages/' + m.id, { method: 'DELETE' });
+        this.messages = this.messages.filter(item => item.id !== m.id);
+        this.$emit('unread', this.unreadCount);
+      } catch (e) {
+        alert('删除失败：' + e.message);
       }
     }
   },

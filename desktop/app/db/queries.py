@@ -1437,8 +1437,10 @@ def get_unread_messages(session: Session, limit: int = 50) -> list[Message]:
 
 
 def get_all_messages(session: Session, limit: int = 200) -> list[Message]:
-    """获取所有消息（按时间倒序）。"""
-    return session.query(Message).order_by(Message.created_at.desc()).limit(limit).all()
+    """获取所有未忽略的消息（按时间倒序）。"""
+    return session.query(Message).filter(
+        Message.is_dismissed == False,
+    ).order_by(Message.created_at.desc()).limit(limit).all()
 
 
 def mark_message_read(session: Session, msg_id: int) -> bool:
@@ -1453,9 +1455,19 @@ def mark_all_messages_read(session: Session) -> None:
 
 
 def dismiss_message(session: Session, msg_id: int) -> bool:
-    """忽略一条消息；返回是否存在对应消息。"""
-    updated = session.query(Message).filter(Message.id == msg_id).update({"is_dismissed": True})
-    return updated > 0
+    """物理删除指定消息；返回是否删除成功。"""
+    deleted = session.query(Message).filter(
+        Message.id == msg_id
+    ).delete(synchronize_session=False)
+    return (deleted or 0) > 0
+
+
+def delete_read_messages(session: Session) -> int:
+    """物理删除所有已读消息（含历史残留已忽略消息）；返回删除条数。"""
+    deleted = session.query(Message).filter(
+        or_(Message.is_read == True, Message.is_dismissed == True)
+    ).delete(synchronize_session=False)
+    return int(deleted or 0)
 
 
 def get_unread_message_count(session: Session) -> int:
