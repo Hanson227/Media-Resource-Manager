@@ -277,15 +277,13 @@ GET /api/files/{file_id}
 
 返回完整字段：路径、哈希值、分辨率、视频时长等。手机 APP 可据此判断是否要显示"视频"角标。
 
-#### 获取缩略图路径
+#### 获取缩略图二进制
 
 ```
 GET /api/files/{file_id}/thumbnail
 ```
 
-> ⚠️ **注意**：此端点返回的是**本地文件系统路径**（如 `D:\data\.thumbnails\101_thumb.jpg`），手机端无法直接使用。
->
-> **手机端方案**：参见第 4 节"缩略图与媒体文件"。
+直接返回缩略图图片二进制（`image/jpeg`，缓存缺失时按需生成，HEIC/HEIF 自动转 JPEG 并烘焙 EXIF 方向）。详见第 4.1 节。
 
 #### 删除文件
 
@@ -1460,7 +1458,7 @@ struct MediaApi {
 | 限制 | 说明 | 缓解方案 |
 |-----------|-------|----------------|
 | **缩略图 HTTP 服务** | 已支持（见 4.1），`/api/files/{id}/thumbnail` 直接返回图片二进制 | 无需额外处理 |
-| **文件下载/流媒体** | `/api/files/{id}/stream` 支持 Range 请求与常见容器格式 | HEVC/AV1 等需浏览器原生解码支持，或走 SMB |
+| **文件下载/流媒体** | `/api/files/{id}/stream` 支持 Range 请求与常见容器格式 | 浏览器不原生支持的容器（MKV/AVI/FLV/TS/WMV/RMVB 等）可走 `/api/transcode/*` 按需转码为 MP4（见 3.10），或走 SMB |
 | **鉴权** | 设置 4 位 Web 密码后 `/api/*` 强制 Bearer 令牌 | token 由 verify 签发，12h 有效；修改密码即失效；标签类请求可用 `?token=` 回退 |
 | **搜索** | API 不支持模糊搜索文件名 | 可在 APP 端拉取数据后本地过滤 |
 | **分页** | 部分端点有 hard limit（如 per_page <= 200） | 如有更大需求可回调参 |

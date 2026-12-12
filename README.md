@@ -23,21 +23,18 @@ Media/
 │   ├── tests/
 │   └── config.json
 ├── web/                 # Web 前端 SPA（Vue 3，vendor/ 内含离线 Vue，无需外网）
-├── docs/                # 参考文档（查重口径 / HEIC / Web 前端 / 便携版 / 踩坑速查），按需读
+├── docs/                # 本地参考文档（docs/active/ 活跃规范、docs/archive/ 归档），按需查阅
 ├── API.md               # HTTP API 契约
 ├── README.md
-└── CLAUDE.md            # 仓库约定与铁律（模块职责、命令、纪律的唯一来源）
+└── AGENTS.md            # 仓库开发约定、验证命令与架构约束
 ```
 
-> 桌面端分层与各模块职责、Web 前端的加载顺序（js-core → js-gesture → js-pages →
-> js-app，不可调换）都在 [CLAUDE.md](CLAUDE.md) 的 `## Repo Structure` /
-> `## Architecture (desktop/)`。**那里是单一来源**，本文件不复述——两份文档写同一件事，
-> 迟早各自腐烂（README 曾长期停留在 Caffe/OpenFace 时代）。
+> 面向 AI 协作与开发约束的统一说明见 [AGENTS.md](AGENTS.md)，HTTP 接口字段级契约见 [API.md](API.md)。
 
 ## 功能
 
 - **文件夹级资源管理** — 自动扫描本地文件夹，将包含媒体文件的目录识别为"资源单元"，支持嵌套场景
-- **一键智能查重** — 自动计算哈希+人脸特征+视频抽帧，多策略匹配：MD5（精确）→ 视频帧 → pHash（感知）→ dHash（差异），按杰卡德指数 + 包含度判定单元级重复（完整口径见 [docs/dedup-pipeline.md](docs/dedup-pipeline.md)）
+- **一键智能查重** — 自动计算哈希+人脸特征+视频抽帧，多策略匹配：MD5（精确）→ 视频帧 → pHash（感知）→ dHash（差异），按杰卡德指数 + 包含度判定单元级重复（完整口径见 [docs/active/dedup-pipeline.md](docs/active/dedup-pipeline.md)）
 - **人脸识别** — OpenCV Zoo ONNX 模型：YuNet 检测 + SFace 128 维特征。人脸**不参与**重复判定（回答的是"是不是同一个人"，不是"是不是同一个文件"），只作为「同演员」线索展示
 - **缩略图预览** — 图像/视频自动生成缩略图，支持网格浏览、空格键快速预览
 - **HEIC 检查与转换** — 与 Web 端同一套编排：检查全库（含未入库的）HEIC →
@@ -81,7 +78,7 @@ SQLite + WAL 模式，12 张表：
 ```
 
 完整口径（阈值常量、视频同一性判据、人脸匹配语义、旧结论的处理）见
-[docs/dedup-pipeline.md](docs/dedup-pipeline.md)。
+[docs/active/dedup-pipeline.md](docs/active/dedup-pipeline.md)。
 
 ## 快速开始
 
@@ -114,14 +111,20 @@ python main.py
 ### 测试
 
 ```bash
-# 后端 + API 端到端测试（桌面完整档）
+# 静态架构与代码不变量检查
+python desktop/tests/test_invariants.py
+
+# 后端 + API + UI 信号测试（桌面完整档，自动含静态检查）
 cd desktop && python tests/test_flow.py
 
 # 便携版（能力降级 / 数据根 / 盘符改库 / 数据迁移 / 无 Qt 断言）
 cd desktop && python tests/test_lite.py
 
+# 视频按需转码测试
+cd desktop && python tests/test_transcode.py
+
 # Web 前端浏览器测试（自带 19528 测试服务与独立数据库；无系统 Chrome 时自动回退 Playwright Chromium）
-PYTHONIOENCODING=utf-8 python tests/test_web_playwright.py
+PYTHONIOENCODING=utf-8 python desktop/tests/test_web_playwright.py
 ```
 
 ### 便携版（无桌面 GUI）
@@ -148,7 +151,7 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 [`app/utils/capabilities.py`](desktop/app/utils/capabilities.py) 在运行时探测
 （包里有没有 OpenCV / pillow-heif / rawpy / 人脸模型 / PySide6），并如实报进
 `/api/features`；查重路由在任何打包组合下都存在（文件级查重只需要 Pillow）。
-详见 [docs/portable-lite.md](docs/portable-lite.md)。
+详见 [docs/active/portable-lite.md](docs/active/portable-lite.md)。
 
 - 数据（数据库 / 缩略图 / Web 密码）可全部放在 `--data-root` 指定的目录
   （建议移动硬盘），程序目录不存数据；换机器后**即使盘符变了也会自动找到**它；
@@ -160,7 +163,7 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 - 打包产物内置本地 Vue/vue-router，**断网也能打开页面**。
 
 完整说明（数据根解析规则、改库边界、手机访问与防火墙、x64 平台范围、排障表）见
-[docs/portable-lite.md](docs/portable-lite.md)。
+[docs/active/portable-lite.md](docs/active/portable-lite.md)。
 
 ### 配置
 
@@ -182,9 +185,9 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 
 > `data_root` 为 `null` 表示不启用数据根（路径相对程序目录，与旧版本一致）。
 > 设成移动硬盘上的目录（如 `"E:\\MediaData"`）后，数据库/缩略图/Web 密码都跟着它走，
-> 换盘符也能自动定位 —— 见 [docs/portable-lite.md](docs/portable-lite.md)。
+> 换盘符也能自动定位 —— 见 [docs/active/portable-lite.md](docs/active/portable-lite.md)。
 > `profile` 只是"这是哪个包"的展示标签，**不影响功能**：功能可用性由
-> `app/utils/capabilities.py` 的能力探测决定（见 [docs/portable-lite.md](docs/portable-lite.md)）。
+> `app/utils/capabilities.py` 的能力探测决定（见 [docs/active/portable-lite.md](docs/active/portable-lite.md)）。
 
 > Web 访问密码（`web_pin`）**不放在这个文件里**：它持久化在 gitignore 的
 > `desktop/data/.web_pin`。旧版本 config.json 里若有明文 `web_pin`，启动时会一次性迁移过去。
@@ -207,7 +210,7 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 | GET | `/api/files/{id}` | 文件详情 |
 | GET | `/api/files/{id}/thumbnail` | 缩略图二进制（缓存缺失时按需生成） |
 | GET | `/api/files/{id}/stream` | 流式传输原始文件（支持 Range，HEIC 转 JPEG） |
-| DELETE | `/api/files/{id}` | 删除文件记录 |
+| DELETE | `/api/files/{id}` | 删除文件（默认 `mode=trash` 移至回收站并删库记录；可选 `record` / `delete`） |
 | GET | `/api/dedup/results` | 查重结果列表（分页） |
 | GET | `/api/dedup/results/{id}` | 查重详情（含文件匹配列表） |
 | POST | `/api/dedup/results/{id}/resolve` | 处理查重结果（keep_a/keep_b/whitelist/ignore 等） |
@@ -227,7 +230,7 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 | POST/DELETE | `/api/tags` `/api/tags/{id}` | 标签 CRUD |
 | GET/PUT | `/api/tags/by-file/{id}` | 文件标签查询 / 全量替换 |
 | GET | `/api/tags/mapped-files` | 标签-文件批量映射 |
-| GET | `/api/features` | 运行档位与能力开关（轻量档 `dedup=false`，前端据此隐藏查重入口） |
+| GET | `/api/features` | 运行时能力探测与数据根状态（前端据此控制功能入口显隐） |
 | GET | `/api/library/volumes` | 就绪卷（盘符/卷标/可用空间） |
 | GET | `/api/library/browse` | 服务端目录浏览（便携版"选媒体库目录"用） |
 | GET/POST | `/api/library/roots` | 媒体库根列表（含不可达原因与候选位置）/ 添加 |
@@ -237,6 +240,7 @@ $env:MEDIA_BUILD_WITH_FACE="1"; pyinstaller build_web.spec   # +38MB（人脸线
 | GET | `/api/library/scan/{task_id}` / `active-task` | 轮询扫描进度 / 接上跨页任务 |
 | GET/POST | `/api/settings` `/api/settings/data-root` | 数据位置 / 迁移数据根（copy\|move） |
 | POST | `/api/settings/thumbnail-cache` | 切换缩略图缓存目录（热切换，无需重启） |
+| GET/POST | `/api/transcode/*` | Web 播放按需转码（状态 / 启动 / 取消 / MP4 流 / 活跃任务） |
 
 > 鉴权：桌面端设置 4 位 Web 密码后，除 `/api/health`、`/api/auth/*` 外
 > 所有 `/api/*` 请求必须携带 `Authorization: Bearer <token>`
@@ -255,7 +259,7 @@ Web 前端是基于 Vue 3 的 SPA，通过桌面端内置的 FastAPI 服务器�
 - **数据位置**：查看数据目录占用、迁移数据根 / 缩略图缓存目录（便携版）
 - **路径修复**：盘符变化后列候选位置并一键改库
 - 视频播放：播放/暂停、进度拖动、倍速播放、手势快进快退
-- 查重结果查看和处理（轻量档下自动隐藏）
+- 查重结果查看、分组浏览与一键合并处置
 - HEIC 检查与转换（**设置里的工具入口**，不占导航栏目：检查全库 HEIC → 勾选 → 批量转 JPG，进度跨页存活）
 - 消息中心
 - 访问密码锁屏
@@ -264,28 +268,15 @@ Web 前端是基于 Vue 3 的 SPA，通过桌面端内置的 FastAPI 服务器�
 ## 已知限制
 
 - **人脸检测性能** — CPU 上每张图 ~200-300ms，大量文件时请耐心等待索引完成；可考虑 GPU 加速
-- **Web 视频预览** — 依赖浏览器原生解码器，HEVC/Dolby Vision 等编码可能不兼容
+- **Web 视频预览** — MP4/WebM 直放；MKV/AVI/FLV/TS/WMV/RMVB 等浏览器不原生支持的容器通过内置 `imageio-ffmpeg` 按需转码为 H.264/AAC MP4 并按画质缓存
 - **桌面端视频预览** — QMediaPlayer 依赖系统解码器，部分编码（HEVC/AV1）可能需额外安装
 - **非视频类型** — RAW 格式依赖 `rawpy`；HEIC/HEIF 依赖 `pillow-heif`（pHash/dHash/人脸/缩略图/浏览器预览/转换全链路均已支持，**不需要**先把 HEIC 转成 JPG 才能查重）
 - **AVIF** — 未纳入媒体扩展名清单，不参与扫描与转换
 
 ## 开发
 
-```bash
-# 后端 + API 测试
-cd desktop && python tests/test_flow.py
-
-# Web 前端浏览器测试
-PYTHONIOENCODING=utf-8 python tests/test_web_playwright.py
-```
-
-### 设计原则与开发纪律
-
-见 [CLAUDE.md](CLAUDE.md) 的 `## Key Design Patterns`、`## 铁律速查`、`## Bug Fix 纪律`，
-以及 `docs/` 下的参考文档（查重口径、HEIC、Web 前端、踩坑速查）。不在本文件重复。
-
-**改完代码必须跑测试**，命令见上文「测试」。
+开发约束、测试纪律与按需文档地图见 [AGENTS.md](AGENTS.md)。改完代码请按上文「测试」章节运行对应测试套件。
 
 ## 许可
 
-本项目基于 MIT 许可证开源。
+本项目基于 Apache 2.0 许可证开源，详见 [LICENSE](LICENSE)。
