@@ -4,6 +4,7 @@
 """
 
 import logging
+import re
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -13,6 +14,9 @@ from app.db.engine import DatabaseManager
 from app.db import queries as q
 
 logger = logging.getLogger(__name__)
+
+_TAG_NAME_MAX_LEN = 64
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 router = APIRouter(prefix="/api/tags", tags=["标签"])
 
@@ -35,12 +39,30 @@ def list_tags():
 @router.post("")
 def create_tag(name: str, color: Optional[str] = None):
     """创建新标签。"""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="标签名称不能为空")
+    if len(clean_name) > _TAG_NAME_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"标签名称不能超过 {_TAG_NAME_MAX_LEN} 个字符",
+        )
+    clean_color: Optional[str] = None
+    if color is not None:
+        stripped_color = color.strip()
+        if stripped_color:
+            if not _HEX_COLOR_RE.match(stripped_color):
+                raise HTTPException(
+                    status_code=400,
+                    detail="标签颜色格式无效，请使用 #RRGGBB",
+                )
+            clean_color = stripped_color
     try:
         with DatabaseManager.session() as session:
-            existing = q.get_tag_by_name(session, name)
+            existing = q.get_tag_by_name(session, clean_name)
             if existing:
-                raise HTTPException(status_code=409, detail=f"标签已存在: {name}")
-            tag = q.create_tag(session, name, color)
+                raise HTTPException(status_code=409, detail=f"标签已存在: {clean_name}")
+            tag = q.create_tag(session, clean_name, clean_color)
             return {"id": tag.id, "name": tag.name, "color": tag.color}
     except HTTPException:
         raise
@@ -83,10 +105,20 @@ def get_file_tags(file_id: int):
 @router.put("/by-file/{file_id}")
 def set_file_tags(file_id: int, tag_ids: list[int]):
     """设置文件的标签（全量替换）。"""
+    unique_ids = list(dict.fromkeys(tag_ids))
     try:
         with DatabaseManager.session() as session:
-            q.set_file_tags(session, file_id, tag_ids)
+            if not q.get_file_by_id(session, file_id):
+                raise HTTPException(status_code=404, detail=f"文件不存在: {file_id}")
+            if unique_ids:
+                existing = q.get_existing_tag_ids(session, unique_ids)
+                missing = [tid for tid in unique_ids if tid not in existing]
+                if missing:
+                    raise HTTPException(status_code=404, detail=f"标签不存在: {missing}")
+            q.set_file_tags(session, file_id, unique_ids)
             return StatusResponse(success=True, message="标签已更新")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"操作失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="内部服务器错误")

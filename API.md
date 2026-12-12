@@ -734,6 +734,8 @@ GET /api/messages/unread-count
 POST /api/messages/{msg_id}/read
 ```
 
+`msg_id` 不存在时返回 `404`。
+
 #### 全部标记已读
 
 ```
@@ -745,6 +747,8 @@ POST /api/messages/read-all
 ```
 DELETE /api/messages/{msg_id}
 ```
+
+`msg_id` 不存在时返回 `404`。
 
 ### 3.5 系统
 
@@ -769,7 +773,7 @@ GET /
 |------|------|
 | `GET  /api/auth/status` | 查询是否启用密码 → `{"pin_required": true/false}` |
 | `POST /api/auth/verify` | 请求体 `{"pin": "1234"}` → `{"verified": true, "token": "..."}`；错误返回 403 |
-| `POST /api/auth/change-pin` | 请求体 `{"old_pin": "...", "new_pin": "..."}`；成功后旧令牌全部失效 |
+| `POST /api/auth/change-pin` | 请求体 `{"old_pin": "...", "new_pin": "..."}`；未设密码时仅允许本机回环首次设置（局域网返回 403）；成功后旧令牌全部失效 |
 
 免鉴权端点：`GET /api/health`、`GET /api/auth/status`、`POST /api/auth/verify`、
 `POST /api/auth/change-pin`、CORS 预检（OPTIONS）。
@@ -1269,7 +1273,10 @@ GET  /api/transcode/active
 
 ---
 
-### 3.11 标签映射
+### 3.11 标签与文件标签映射
+
+- `POST /api/tags?name=...&color=...`：创建标签。`name` 自动去首尾空格（空串或超过 64 字符返回 `400`），`color` 可选（非空时须为 `#RRGGBB`，否则返回 `400`），重名返回 `409`。
+- `PUT /api/tags/by-file/{file_id}`：请求体 `[1, 2]` 全量替换文件标签（自动保序去重）；`file_id` 或任意 `tag_id` 不存在时返回 `404`。
 
 ```
 GET /api/tags/mapped-files?unit_id=42&tag_ids=1,2

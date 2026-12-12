@@ -1441,9 +1441,10 @@ def get_all_messages(session: Session, limit: int = 200) -> list[Message]:
     return session.query(Message).order_by(Message.created_at.desc()).limit(limit).all()
 
 
-def mark_message_read(session: Session, msg_id: int) -> None:
-    """标记消息为已读。"""
-    session.query(Message).filter(Message.id == msg_id).update({"is_read": True})
+def mark_message_read(session: Session, msg_id: int) -> bool:
+    """标记消息为已读；返回是否存在对应消息。"""
+    updated = session.query(Message).filter(Message.id == msg_id).update({"is_read": True})
+    return updated > 0
 
 
 def mark_all_messages_read(session: Session) -> None:
@@ -1451,9 +1452,10 @@ def mark_all_messages_read(session: Session) -> None:
     session.query(Message).filter(Message.is_read == False).update({"is_read": True})
 
 
-def dismiss_message(session: Session, msg_id: int) -> None:
-    """忽略一条消息。"""
-    session.query(Message).filter(Message.id == msg_id).update({"is_dismissed": True})
+def dismiss_message(session: Session, msg_id: int) -> bool:
+    """忽略一条消息；返回是否存在对应消息。"""
+    updated = session.query(Message).filter(Message.id == msg_id).update({"is_dismissed": True})
+    return updated > 0
 
 
 def get_unread_message_count(session: Session) -> int:
@@ -1578,6 +1580,14 @@ def get_all_tags(session: Session) -> list[FileTag]:
 def get_tag_by_id(session: Session, tag_id: int) -> Optional[FileTag]:
     """按 ID 获取标签。"""
     return session.query(FileTag).filter(FileTag.id == tag_id).first()
+
+
+def get_existing_tag_ids(session: Session, tag_ids: list[int]) -> set[int]:
+    """批量查询存在的标签 ID 集合。"""
+    if not tag_ids:
+        return set()
+    rows = session.query(FileTag.id).filter(FileTag.id.in_(tag_ids)).all()
+    return {r[0] for r in rows}
 
 
 def get_tag_by_name(session: Session, name: str) -> Optional[FileTag]:

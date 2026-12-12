@@ -61,8 +61,11 @@ def mark_read(msg_id: int):
     """标记消息为已读。"""
     try:
         with DatabaseManager.session() as session:
-            q.mark_message_read(session, msg_id)
+            if not q.mark_message_read(session, msg_id):
+                raise HTTPException(status_code=404, detail=f"消息不存在: {msg_id}")
             return StatusResponse(success=True, message=f"消息 {msg_id} 已标记为已读")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"操作失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="内部服务器错误")
@@ -85,8 +88,11 @@ def dismiss_message(msg_id: int):
     """忽略/关闭一条消息。"""
     try:
         with DatabaseManager.session() as session:
-            q.dismiss_message(session, msg_id)
+            if not q.dismiss_message(session, msg_id):
+                raise HTTPException(status_code=404, detail=f"消息不存在: {msg_id}")
             return StatusResponse(success=True, message=f"消息 {msg_id} 已忽略")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"操作失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="内部服务器错误")

@@ -39,6 +39,14 @@ _AUTH_TOKEN_TTL = 12 * 3600  # 12 小时
 _AUTH_ALLOWED_UNAUTH_PREFIXES = (
     "/api/health", "/api/auth/status", "/api/auth/verify", "/api/auth/change-pin",
 )
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"})
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    """判断请求来源是否为本机回环地址。"""
+    if not host:
+        return False
+    return host.strip().lower() in _LOOPBACK_HOSTS
 _auth_tokens: dict[str, float] = {}          # token -> 过期时间戳
 _auth_tokens_lock = threading.Lock()
 
@@ -317,6 +325,15 @@ def create_app(config: AppConfig, runtime: Optional[dict] = None) -> FastAPI:
         if not cfg:
             return JSONResponse(status_code=500, content={"success": False, "error": "配置不可用"})
         client_ip = request.client.host if request.client else "unknown"
+        # 未配置密码时仅限本机回环首次设密，防止局域网抢设 PIN 反锁机主
+        if not cfg.web_pin and not _is_loopback_host(client_ip):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "success": False,
+                    "error": "首次设置访问密码仅允许在本机操作，请在本机浏览器或桌面端设置",
+                },
+            )
         # 如果已设置密码，必须验证旧密码
         if cfg.web_pin:
             retry_after = _auth_retry_after(client_ip)

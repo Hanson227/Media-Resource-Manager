@@ -8920,6 +8920,88 @@ def test_mainwindow_settings_hot_reload_grid():
         window.close()
 
 
+def test_change_pin_loopback_guard():
+    """测试 48: 未设 PIN 时 POST /api/auth/change-pin 仅限本机回环首次设置。"""
+    section("测试 48: change-pin 首次设密回环保护")
+    import shutil
+    import config as config_module
+    from unittest.mock import patch
+    from app.api.server import create_app, _revoke_all_auth_tokens, _clear_auth_failures
+
+    tmp = Path(tempfile.mkdtemp(prefix="pin_guard_"))
+    try:
+        cfg_path = tmp / "config.json"
+        cfg = AppConfig(web_pin="")
+        with patch.object(config_module, "_pin_override_dir", tmp / "data"):
+            cfg.to_file(cfg_path, omit=("profile",))
+            app = create_app(cfg, {"config_path": str(cfg_path)})
+
+            lan_client = TestClient(app, client=("192.168.1.50", 50000))
+            r_lan = lan_client.post("/api/auth/change-pin", json={"old_pin": "", "new_pin": "1234"})
+            check("未设 PIN 时局域网首次设密被拒绝 (403)", r_lan.status_code == 403)
+            check("局域网被拒后 web_pin 仍为空", app.state.config.web_pin == "")
+
+            local_client = TestClient(app, client=("127.0.0.1", 50000))
+            r_local = local_client.post("/api/auth/change-pin", json={"old_pin": "", "new_pin": "1234"})
+            check("未设 PIN 时本机回环首次设密成功 (200)",
+                  r_local.status_code == 200 and r_local.json().get("pin_required") is True)
+            check("本机设密后 web_pin 已生效", app.state.config.web_pin == "1234")
+
+            r_lan_bad = lan_client.post("/api/auth/change-pin", json={"old_pin": "0000", "new_pin": "5678"})
+            check("已设 PIN 后局域网错误旧密码仍返回 403", r_lan_bad.status_code == 403)
+
+            r_lan_ok = lan_client.post("/api/auth/change-pin", json={"old_pin": "1234", "new_pin": "5678"})
+            check("已设 PIN 后局域网凭正确旧密码可改密 (200)",
+                  r_lan_ok.status_code == 200 and app.state.config.web_pin == "5678")
+    finally:
+        _clear_auth_failures("192.168.1.50")
+        _clear_auth_failures("127.0.0.1")
+        _revoke_all_auth_tokens()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_tags_and_messages_validation():
+    """测试 49: tags 与 messages API 参数校验与 404/400 语义。"""
+    section("测试 49: tags/messages 校验与状态码边界")
+    from app.api.server import create_app
+    from app.db.models import MediaFile
+
+    app = create_app(AppConfig())
+    client = TestClient(app)
+
+    check("空白标签名返回 400", client.post("/api/tags", params={"name": "   "}).status_code == 400)
+    check("超 64 字符标签名返回 400", client.post("/api/tags", params={"name": "a" * 65}).status_code == 400)
+    check("非法颜色格式返回 400", client.post("/api/tags", params={"name": "BadColor", "color": "nothex"}).status_code == 400)
+
+    r_ok = client.post("/api/tags", params={"name": "  TrimTag  ", "color": "#12abEF"})
+    check("合法标签去首尾空格创建成功 (200)", r_ok.status_code == 200 and r_ok.json().get("name") == "TrimTag")
+    tid = r_ok.json().get("id")
+
+    try:
+        check("PUT by-file 不存在 file_id 返回 404",
+              client.put("/api/tags/by-file/9999999", json=[]).status_code == 404)
+
+        with DatabaseManager.session() as session:
+            mf = session.query(MediaFile).first()
+            fid = mf.id if mf else None
+        if fid and tid:
+            check("PUT by-file 不存在 tag_id 返回 404",
+                  client.put(f"/api/tags/by-file/{fid}", json=[9999999]).status_code == 404)
+            r_dup = client.put(f"/api/tags/by-file/{fid}", json=[tid, tid])
+            check("PUT by-file 重复 tag_ids 自动去重返回 200", r_dup.status_code == 200)
+            r_get = client.get(f"/api/tags/by-file/{fid}")
+            check("重复 tag_ids 只关联一次", len(r_get.json().get("tags", [])) == 1)
+            client.put(f"/api/tags/by-file/{fid}", json=[])
+    finally:
+        if tid:
+            client.delete(f"/api/tags/{tid}")
+
+    check("POST /api/messages/9999999/read 返回 404",
+          client.post("/api/messages/9999999/read").status_code == 404)
+    check("DELETE /api/messages/9999999 返回 404",
+          client.delete("/api/messages/9999999").status_code == 404)
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9090,6 +9172,8 @@ def main():
         test_hash_engine_invalid_video_interval()
         test_thumbnail_meta_params_and_grid_cache()
         test_mainwindow_settings_hot_reload_grid()
+        test_change_pin_loopback_guard()
+        test_tags_and_messages_validation()
 
     finally:
         # 清理数据库连接
