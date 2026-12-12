@@ -9057,6 +9057,132 @@ def test_stream_range_cache_and_invalidation():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_watcher_ignores_pure_reads_and_batches_ui():
+    """测试 51: FileWatcher 在 Windows 屏蔽纯读假事件，且 MainWindow 合并刷新并仅在命中当前单元时重载。"""
+    section("测试 51: FileWatcher 纯读屏蔽与 UI 合并刷新")
+    import os
+    import shutil
+    import time
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from watchdog.events import FileModifiedEvent
+    from app.core.watcher import MediaFileEventHandler, FileWatcher
+    from app.ui.main_window import MainWindow
+
+    QApplication.instance() or QApplication([])
+
+    # 1. MediaFileEventHandler：屏蔽旧 mtime 与重复 (mtime_ns, size)
+    handler_events = []
+    handler = MediaFileEventHandler(
+        extensions=frozenset({".jpg", ".mp4"}),
+        on_change=lambda ev: handler_events.append(ev),
+        debounce_ms=40,
+        ignore_stale_modified_sec=60.0,
+    )
+    tmp = Path(tempfile.mkdtemp(prefix="watcher_pure_read_"))
+    watcher = None
+    unit_a_id = None
+    unit_b_id = None
+    try:
+        old_file = tmp / "old.jpg"
+        old_file.write_bytes(b"img-data")
+        old_ts = time.time() - 7200
+        os.utime(old_file, (old_ts, old_ts))
+
+        handler.on_modified(FileModifiedEvent(str(old_file)))
+        time.sleep(0.1)
+        check("W-READ-1: 旧文件首次 metadata/atime modified 被忽略", len(handler_events) == 0)
+
+        # 真实写入使 mtime 变成当前时间 → 应触发一次
+        old_file.write_bytes(b"img-data-updated")
+        handler.on_modified(FileModifiedEvent(str(old_file)))
+        time.sleep(0.1)
+        check("W-READ-2: 真实修改文件内容后触发 modified", len(handler_events) == 1)
+
+        # 指纹未变的重复 modified → 忽略
+        handler_events.clear()
+        handler.on_modified(FileModifiedEvent(str(old_file)))
+        time.sleep(0.1)
+        check("W-READ-3: 指纹未变的重复 modified 被忽略", len(handler_events) == 0)
+
+        # 2. 真实 FileWatcher 监听目录：纯读取旧 atime 文件应 0 触发，真正写入/新建应触发
+        real_events = []
+        real_handler = MediaFileEventHandler(
+            extensions=frozenset({".jpg"}),
+            on_change=lambda ev: real_events.append((ev.change_type, ev.path)),
+            debounce_ms=60,
+        )
+        obs_file = tmp / "read_only.jpg"
+        obs_file.write_bytes(b"read-test")
+        os.utime(obs_file, (old_ts, old_ts))
+
+        watcher = FileWatcher(real_handler)
+        watcher.add_root(tmp)
+        watcher.start()
+        time.sleep(0.25)
+        real_events.clear()
+
+        _ = obs_file.read_bytes()
+        time.sleep(0.35)
+        check(f"W-READ-4: FileWatcher 纯读取文件 0 触发 (实测 {len(real_events)})", len(real_events) == 0)
+
+        created_file = tmp / "new_photo.jpg"
+        created_file.write_bytes(b"new-bytes")
+        deadline = time.time() + 1.5
+        while time.time() < deadline and not any(p == created_file for _, p in real_events):
+            time.sleep(0.05)
+        check("W-READ-5: FileWatcher 真正新建媒体文件仍正常触发",
+              any(p == created_file for _, p in real_events))
+        watcher.stop()
+        watcher = None
+
+        # 3. _is_path_in_dir 边界 + MainWindow 合并刷新逻辑
+        check("W-UI-1: _is_path_in_dir 精确前缀隔离 F:\\a 与 F:\\ab",
+              MainWindow._is_path_in_dir(r"F:\a\1.jpg", r"F:\a")
+              and not MainWindow._is_path_in_dir(r"F:\ab\1.jpg", r"F:\a"))
+
+        dir_a = tmp / "unit_a"
+        dir_b = tmp / "unit_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp))
+            ua = q.create_unit(session, str(dir_a), "unit_a", root.id, file_count=0, total_size=0)
+            ub = q.create_unit(session, str(dir_b), "unit_b", root.id, file_count=0, total_size=0)
+            unit_a_id, unit_b_id = ua.id, ub.id
+
+        win = MainWindow(AppConfig(watcher_enabled=False))
+        try:
+            win._current_unit_id = unit_a_id
+            reload_calls = []
+            refresh_calls = []
+            with patch.object(win._tree_view, "refresh_model", side_effect=lambda: refresh_calls.append(1)), \
+                 patch.object(win, "_on_reload_current_unit", side_effect=lambda: reload_calls.append(1)):
+                win._on_filesystem_changed(str(dir_b / "other1.jpg"))
+                win._on_filesystem_changed(str(dir_b / "other2.jpg"))
+                win._fs_refresh_timer.stop()
+                win._flush_filesystem_changes()
+                check("W-UI-2: 其它单元变化合并刷新树 1 次且不重载当前单元",
+                      len(refresh_calls) == 1 and len(reload_calls) == 0)
+
+                win._on_filesystem_changed(str(dir_a / "hit.jpg"))
+                win._fs_refresh_timer.stop()
+                win._flush_filesystem_changes()
+                check("W-UI-3: 当前单元内文件变化才重载当前单元",
+                      len(refresh_calls) == 2 and len(reload_calls) == 1)
+        finally:
+            win.stop_background_workers()
+            win.close()
+    finally:
+        if watcher is not None:
+            watcher.stop()
+        with DatabaseManager.session() as session:
+            for uid in (unit_a_id, unit_b_id):
+                if uid is not None:
+                    q.delete_resource_unit(session, uid)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9230,6 +9356,7 @@ def main():
         test_change_pin_loopback_guard()
         test_tags_and_messages_validation()
         test_stream_range_cache_and_invalidation()
+        test_watcher_ignores_pure_reads_and_batches_ui()
 
     finally:
         # 清理数据库连接

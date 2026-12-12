@@ -10,6 +10,7 @@
 """
 
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence
@@ -151,6 +152,11 @@ class MainWindow(QMainWindow):
         self._scan_queue: list[str] = []  # 串行扫描队列
         self._cleanup_worker: Optional[_CleanupWorker] = None
         self._watcher = None
+        self._fs_pending_paths: set[str] = set()
+        self._fs_refresh_timer = QTimer(self)
+        self._fs_refresh_timer.setSingleShot(True)
+        self._fs_refresh_timer.setInterval(500)
+        self._fs_refresh_timer.timeout.connect(self._flush_filesystem_changes)
 
         # 搜索防抖定时器 — 每次按键重置，150ms 空闲后触发放行
         self._filter_timer = QTimer()
@@ -2118,19 +2124,49 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001 — 监控不可用不应阻止程序启动
             logger.warning(f"实时文件监控启动失败: {e}")
 
+    @staticmethod
+    def _is_path_in_dir(path_str: str, dir_str: str) -> bool:
+        """判断 path_str 是否等于或位于 dir_str 目录内（大小写与分隔符安全）。"""
+        if not path_str or not dir_str:
+            return False
+        norm_p = os.path.normcase(os.path.abspath(path_str)).rstrip("\\/")
+        norm_d = os.path.normcase(os.path.abspath(dir_str)).rstrip("\\/")
+        return norm_p == norm_d or norm_p.startswith(norm_d + os.sep)
+
     @Slot(str)
     def _on_filesystem_changed(self, path: str) -> None:
-        """watchdog 线程通过 Qt 信号投递到这里（已在 GUI 线程）。"""
-        logger.info(f"检测到媒体文件变化: {path}")
+        """watchdog 线程通过 Qt 信号投递到这里，合并去抖动后再刷新 UI。"""
+        if path:
+            self._fs_pending_paths.add(path)
+        self._fs_refresh_timer.start()
+
+    @Slot()
+    def _flush_filesystem_changes(self) -> None:
+        """批量刷新一次树模型，仅当变更位于当前单元内时才重载右侧网格。"""
+        if not self._fs_pending_paths:
+            return
+        paths = sorted(self._fs_pending_paths)
+        self._fs_pending_paths.clear()
+        if len(paths) == 1:
+            logger.info(f"检测到媒体文件变化: {paths[0]}")
+        else:
+            logger.info(f"检测到 {len(paths)} 个媒体文件变化，示例: {paths[0]}")
         self._status_bar.set_status("检测到文件变化，正在刷新…")
         try:
             self._tree_view.refresh_model()
             if self._current_unit_id is not None:
-                self._on_reload_current_unit()
+                unit_path = ""
+                with DatabaseManager.session() as session:
+                    u = q.get_unit_by_id(session, self._current_unit_id)
+                    unit_path = u.path if u and u.path else ""
+                if unit_path and any(self._is_path_in_dir(p, unit_path) for p in paths):
+                    self._on_reload_current_unit()
         except Exception as e:  # noqa: BLE001
             logger.warning(f"文件变化后刷新失败: {e}")
 
     def _stop_file_watcher(self) -> None:
+        self._fs_refresh_timer.stop()
+        self._fs_pending_paths.clear()
         if self._watcher is not None:
             try:
                 self._watcher.stop()

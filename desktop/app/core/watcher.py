@@ -9,7 +9,9 @@
 """
 
 import logging
+import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, FrozenSet
@@ -20,6 +22,28 @@ from watchdog.observers import Observer
 from app.utils.media_types import is_media_file
 
 logger = logging.getLogger(__name__)
+
+_MAX_MODIFIED_FINGERPRINTS = 4096
+
+
+def _configure_windows_notify_flags() -> None:
+    """在 Windows 上移除纯读取/安全属性相关的目录监听标志。
+
+    watchdog 默认包含 FILE_NOTIFY_CHANGE_LAST_ACCESS，开启 NTFS atime 更新时
+    读取封面图、视频帧或杀软扫盘都会触发大量假 modified 事件。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import watchdog.observers.winapi as winapi
+        excluded = (
+            getattr(winapi, "FILE_NOTIFY_CHANGE_LAST_ACCESS", 0)
+            | getattr(winapi, "FILE_NOTIFY_CHANGE_SECURITY", 0)
+        )
+        if excluded and hasattr(winapi, "WATCHDOG_FILE_NOTIFY_FLAGS"):
+            winapi.WATCHDOG_FILE_NOTIFY_FLAGS &= ~excluded
+    except Exception as e:  # noqa: BLE001 — 兜底兼容不同 watchdog 版本
+        logger.debug(f"调整 Windows watchdog 监听标志失败: {e}")
 
 
 @dataclass(frozen=True)
@@ -51,6 +75,7 @@ class MediaFileEventHandler(FileSystemEventHandler):
         on_change: Callable[[FileChangeEvent], None],
         debounce_ms: int = 2000,
         ignored_directories: FrozenSet[str] = frozenset({".thumbnails"}),
+        ignore_stale_modified_sec: float = 60.0,
     ) -> None:
         """初始化事件处理器。
 
@@ -59,29 +84,73 @@ class MediaFileEventHandler(FileSystemEventHandler):
             on_change: 当媒体文件变动时的回调函数。
             debounce_ms: 去抖动时间（毫秒）。
             ignored_directories: 递归监控时要忽略的目录名。
+            ignore_stale_modified_sec: 首次遇到 modified 时，若文件 mtime 距离当前超过该秒数则视为纯读/元数据假事件并忽略（<=0 关闭）。
         """
         super().__init__()
         self._extensions = extensions
         self._on_change = on_change
         self._debounce_ms = debounce_ms / 1000.0
+        self._ignore_stale_modified_sec = float(ignore_stale_modified_sec)
         self._ignored_directories = frozenset(
             str(name).casefold() for name in ignored_directories
         )
         self._pending_events: dict[str, tuple[threading.Timer, int]] = {}
+        self._modified_fingerprints: dict[str, tuple[int, int]] = {}
         self._timer_counter = 0
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _stat_fingerprint(path: Path) -> Optional[tuple[int, int, float]]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_mtime)
+        except OSError:
+            return None
+
+    def _record_fingerprint(self, key: str, fp: tuple[int, int]) -> None:
+        with self._lock:
+            if len(self._modified_fingerprints) >= _MAX_MODIFIED_FINGERPRINTS and key not in self._modified_fingerprints:
+                evict_count = _MAX_MODIFIED_FINGERPRINTS // 4
+                for old_key in list(self._modified_fingerprints.keys())[:evict_count]:
+                    self._modified_fingerprints.pop(old_key, None)
+            self._modified_fingerprints[key] = fp
+
     def on_created(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            path = Path(event.src_path)
+            if not self._is_ignored(path) and is_media_file(path, self._extensions):
+                stat_res = self._stat_fingerprint(path)
+                if stat_res is not None:
+                    self._record_fingerprint(str(path), (stat_res[0], stat_res[1]))
         self._handle_event(event, "created")
 
     def on_modified(self, event: FileSystemEvent) -> None:
-        # 文件修改事件非常频繁，只处理媒体文件
+        # 文件修改事件非常频繁，只处理媒体文件，并过滤仅读取(atime)/重复指纹假事件
         if not event.is_directory:
             path = Path(event.src_path)
-            if is_media_file(path, self._extensions):
+            if not self._is_ignored(path) and is_media_file(path, self._extensions):
+                stat_res = self._stat_fingerprint(path)
+                if stat_res is not None:
+                    mtime_ns, size, mtime = stat_res
+                    fp = (mtime_ns, size)
+                    key = str(path)
+                    with self._lock:
+                        prev = self._modified_fingerprints.get(key)
+                        if prev == fp:
+                            return
+                        if (
+                            prev is None
+                            and self._ignore_stale_modified_sec > 0
+                            and abs(time.time() - mtime) > self._ignore_stale_modified_sec
+                        ):
+                            self._modified_fingerprints[key] = fp
+                            return
+                    self._record_fingerprint(key, fp)
                 self._handle_event(event, "modified")
 
     def on_deleted(self, event: FileSystemEvent) -> None:
+        with self._lock:
+            self._modified_fingerprints.pop(str(Path(event.src_path)), None)
         self._handle_event(event, "deleted")
 
     def on_moved(self, event: FileSystemEvent) -> None:
@@ -98,6 +167,11 @@ class MediaFileEventHandler(FileSystemEventHandler):
         dest_is_media = is_media_file(dest, self._extensions) if not event.is_directory else False
 
         if dest_is_media and not self._is_ignored(dest):
+            with self._lock:
+                self._modified_fingerprints.pop(str(src), None)
+            stat_res = self._stat_fingerprint(dest)
+            if stat_res is not None:
+                self._record_fingerprint(str(dest), (stat_res[0], stat_res[1]))
             # 移入或重命名为媒体文件
             change_event = FileChangeEvent(
                 path=dest,
@@ -107,6 +181,8 @@ class MediaFileEventHandler(FileSystemEventHandler):
             )
             self._debounce_and_emit(str(dest), change_event)
         elif src_is_media and not dest_is_media and not self._is_ignored(src):
+            with self._lock:
+                self._modified_fingerprints.pop(str(src), None)
             # 移出监控范围或重命名为非媒体文件 → 视为删除
             change_event = FileChangeEvent(
                 path=src,
@@ -194,6 +270,7 @@ class FileWatcher:
         参数:
             event_handler: watchdog 事件处理器。
         """
+        _configure_windows_notify_flags()
         self._observer = Observer()
         self._event_handler = event_handler
         self._watched_paths: dict[str, object] = {}
