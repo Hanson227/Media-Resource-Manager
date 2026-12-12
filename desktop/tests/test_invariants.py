@@ -14,6 +14,7 @@
 9. desktop/config.json 不得包含明文 web_pin
 10. Web 应用壳脚本顺序、sw.js 预缓存一致性、窄屏两列 CSS 约束、JS 语法检查
 11. 全库源码无残留 Git 合并冲突标记（<<<<<<< / ======= / >>>>>>>）
+12. Qt 生命周期事件（resizeEvent 等）内禁止调用 .connect()（会随事件重复累积绑定）
 
 可独立运行：
     python desktop/tests/test_invariants.py
@@ -313,6 +314,29 @@ def check_no_git_conflict_markers() -> list[str]:
     return violations
 
 
+def check_no_qt_connect_in_lifecycle_events() -> list[str]:
+    event_methods = {"resizeEvent", "paintEvent", "showEvent", "hideEvent", "moveEvent"}
+    violations: list[str] = []
+    for path in _iter_py_files(APP_DIR / "ui"):
+        rel = _rel(path)
+        tree = _parse_ast(path)
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if fn.name not in event_methods:
+                continue
+            for node in ast.walk(fn):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "connect"
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno} 禁止在 Qt 事件方法 {fn.name} 内调用 .connect()（会随事件重复累积绑定）"
+                    )
+    return violations
+
+
 INVARIANTS: list[tuple[str, Callable[[], list[str]]]] = [
     ("HEIC 解码注册唯一入口（仅 image_helpers.py 可导入 pillow_heif）", check_single_heif_registration_entry),
     ("core 层纯净性（无 Qt / DB / API / services 依赖）", check_core_layer_purity),
@@ -325,6 +349,7 @@ INVARIANTS: list[tuple[str, Callable[[], list[str]]]] = [
     ("desktop/config.json 不包含明文 web_pin", check_web_pin_absent_from_tracked_config),
     ("Web 应用壳脚本顺序、sw.js 预缓存、手机两列 CSS 与 JS 语法", check_web_shell_sw_and_css_invariants),
     ("源码无 Git 合并冲突标记残留", check_no_git_conflict_markers),
+    ("Qt 生命周期事件（resizeEvent 等）内禁止调用 .connect()", check_no_qt_connect_in_lifecycle_events),
 ]
 
 

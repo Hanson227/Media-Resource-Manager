@@ -526,6 +526,8 @@ class FolderTreeView(QTreeView):
         self.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self.doubleClicked.connect(self._on_double_clicked)
+        self.header().sectionClicked.connect(self._on_header_sort)
+        logger.info("文件夹树视图初始化完成")
 
     def resizeEvent(self, event) -> None:  # noqa: N802 — Qt 命名
         """窄树只保留「名称/大小」两列。
@@ -537,8 +539,6 @@ class FolderTreeView(QTreeView):
         narrow = self.viewport().width() < 430
         self.setColumnHidden(FolderTreeModel.COL_DATE, narrow)
         self.setColumnHidden(FolderTreeModel.COL_TAGS, narrow)
-        self.header().sectionClicked.connect(self._on_header_sort)
-        logger.info("文件夹树视图初始化完成")
 
     def refresh_model(self) -> None:
         """刷新模型并从数据库重新加载。

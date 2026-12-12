@@ -5678,6 +5678,57 @@ def test_tree_filter():
     check("T6: 清空后夏天可见", not view.isRowHidden(1, root0_idx))
 
 
+def test_folder_tree_resize_no_duplicate_sort_connect():
+    """回归：FolderTreeView.resizeEvent 不得重复连接 header().sectionClicked。"""
+    section("TDD T6.1: FolderTreeView resizeEvent 不重复绑定表头排序")
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtGui import QResizeEvent
+    from PySide6.QtCore import QSize
+    if QApplication.instance() is None:
+        QApplication([])
+
+    from app.ui.left_panel.folder_tree import FolderTreeModel, FolderTreeView, TreeNode
+
+    config = AppConfig()
+    model = FolderTreeModel(config)
+    model._roots = [
+        TreeNode(
+            node_type="root", node_id=1, name="测试库1",
+            path="/test1", file_count=2, total_size=300,
+            children=[
+                TreeNode(node_type="unit", node_id=10, name="A",
+                         path="/test1/a", file_count=1, total_size=100),
+                TreeNode(node_type="unit", node_id=11, name="B",
+                         path="/test1/b", file_count=1, total_size=200),
+            ],
+        ),
+    ]
+    model.beginResetModel()
+    model.endResetModel()
+
+    view = FolderTreeView(model)
+
+    for w in (380, 480, 400, 500):
+        view.resizeEvent(QResizeEvent(QSize(w, 400), QSize(w - 20, 400)))
+
+    calls = []
+    orig_set_sort = model.set_sort
+
+    def _wrapped_set_sort(field: str, asc: bool = True):
+        calls.append((field, asc))
+        return orig_set_sort(field, asc)
+
+    model.set_sort = _wrapped_set_sort
+
+    initial_asc = model._sort_asc
+    view.header().sectionClicked.emit(FolderTreeModel.COL_NAME)
+    check("resize 4 次后点击表头只触发 1 次排序", len(calls) == 1)
+    check("点击同列表头后排序方向成功翻转", model._sort_asc == (not initial_asc))
+
+    view.header().sectionClicked.emit(FolderTreeModel.COL_SIZE)
+    check("点击大小列表头再触发 1 次排序", len(calls) == 2 and model._sort_field == "size")
+
+
 def test_search_auto_select_first():
     """TDD-T7: filter_by_name 后 find_first_visible_unit 返回正确。"""
     section("TDD T7: 搜索自动选中首个单元")
@@ -8732,6 +8783,7 @@ def main():
         test_grid_context_menu_signals()
         test_grid_sort()
         test_tree_filter()
+        test_folder_tree_resize_no_duplicate_sort_connect()
         test_search_auto_select_first()
         test_folder_card_click_linking()
         test_tree_expand_unit()
