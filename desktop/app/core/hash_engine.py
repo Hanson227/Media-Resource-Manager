@@ -27,7 +27,7 @@ from app.utils.constants import (
     FACE_VIDEO_MAX_FRAMES,
     VIDEO_MIN_FRAME_BRIGHTNESS,
 )
-from app.utils.image_helpers import imread_unicode, read_image_bgr, VideoCapture_unicode
+from app.utils.image_helpers import read_image_bgr, VideoCapture_unicode
 from app.utils.media_types import is_perceptual_image_extension, is_video_extension
 from app.utils import capabilities
 from app.registry.hash_registry import HashAlgorithmRegistry, create_default_registry

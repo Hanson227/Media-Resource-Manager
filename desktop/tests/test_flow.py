@@ -8634,8 +8634,11 @@ def main():
     create_test_media(temp_root)
 
     try:
-        # 0. 预检——全模块导入
+        # 0. 预检——全模块导入 + 架构不变量静态检查
         test_preflight()
+        section("测试 0.1: 架构与代码不变量静态检查")
+        import test_invariants
+        test_invariants.run_all(check)
         test_hash_worker_video_face_detection()
         test_video_face_frame_plan()
         test_video_face_multi_frame_extraction()

@@ -522,6 +522,7 @@ class FolderTreeView(QTreeView):
         self.setStyle(self._branch_style)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.expandAll()
+        # NOTE: selectionChanged.connect 会累积；后续若替换 model，必须先 disconnect 再重连。
         self.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self.doubleClicked.connect(self._on_double_clicked)
@@ -701,6 +702,7 @@ class FolderTreeView(QTreeView):
                     if child.node_type == "unit" and child.children:
                         for f_row, f_node in enumerate(child.children):
                             if f_node.node_id == file_id:
+                                # NOTE: 展开动画期间 scrollTo 会定位偏移；程序化展开选中前先关闭动画。
                                 self.setAnimated(False)
                                 self.expand(root_idx)
                                 unit_idx = model.index(child_row, 0, root_idx)
@@ -715,6 +717,7 @@ class FolderTreeView(QTreeView):
                                 return True
             return False
         finally:
+            # NOTE: 用 guard flag 而非 QTreeView.blockSignals(True)，后者会连带阻断选中态视觉刷新。
             self._syncing_file = False
 
     @Slot(list)
