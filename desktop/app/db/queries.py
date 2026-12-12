@@ -100,7 +100,7 @@ def get_all_units_by_root(session: Session, root_id: int) -> list[ResourceUnit]:
 
     与 `get_units_by_root`（只取 active）区分：换盘符判断与改库预演必须看到
     "当初扫描出来过、后来被排除"的单元 —— 否则整库不可达会被误判成空库，
-    连"这是不是盘符变了"都判断不出来（实测事故见 docs/portable-lite.md §3）。
+    连"这是不是盘符变了"都判断不出来（实测事故见 docs/active/portable-lite.md §3）。
     """
     return session.query(ResourceUnit).filter(
         ResourceUnit.library_root_id == root_id,
@@ -340,7 +340,7 @@ def exclude_empty_units(session: Session, root_id: int,
                         produced_paths: Sequence[str]) -> list[str]:
     """扫描落库后调用：把本根下本轮没有产出内容的活跃单元标记为排除。
 
-    历史（见 `docs/pitfalls.md` 第 1 节）：旧判据只看目录是否存在，于是
+    历史（见 `docs/active/pitfalls.md` 第 1 节）：旧判据只看目录是否存在，于是
     **目录还在、里面已经没有任何媒体文件**的文件夹（日期文件夹里的零散文件被
     删除或挪进子文件夹）永远清理不到，界面一直显示 "0 个 · 0 B"。补上第二种
     情形后判据是：

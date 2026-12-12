@@ -542,7 +542,7 @@ def find_broken_roots(volumes: Optional[Sequence[Path]] = None,
                       *, with_candidates: bool = True) -> list[dict]:
     """列出"路径已不可达"的媒体库根目录及其候选修复位置。
 
-    区分三种不可达（与删除语义同源，见 docs/pitfalls.md 铁律 3）：
+    区分三种不可达（与删除语义同源，见 docs/active/pitfalls.md 铁律 3）：
       - `volume_offline`：整块盘没连（忘插盘）—— 文件其实还在，改库也没意义；
       - `path_missing`：盘在、目录没了 —— 十有八九是盘符变了，需要改库；
       - `path_missing`（实目录还在）：盘符被另一块盘占用、那块盘上恰好有个

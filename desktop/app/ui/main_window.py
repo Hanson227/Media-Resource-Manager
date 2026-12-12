@@ -80,7 +80,7 @@ def cleanup_missing_paths(root_ids: Optional[Sequence[int]] = None) -> tuple[int
       ① 内容被删/被移走（卷可达）→ 根目录置为不参与扫描、单元标 excluded；
       ② 磁盘没插 / 网络盘掉线（卷不可达）→ **原样保留**。按 ① 处理会让整个库
          瞬间"消失"：忘插盘启动一次，全部单元进"已忽略"，插回盘也回不来
-         （实测事故，见 `docs/pitfalls.md`）。
+         （实测事故，见 `docs/active/pitfalls.md`）。
     另外顺带自愈：之前被 ① 关掉的根，路径回来后重新参与扫描 —— 否则
     「刷新全部」只扫 `enabled` 的根，没有任何代码会把它改回 True，
     用户看到的永远是"刷新没用"。

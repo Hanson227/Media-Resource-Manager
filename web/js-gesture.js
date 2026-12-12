@@ -1,6 +1,6 @@
 /* =============================================================
  * js-gesture.js — 统一手势引擎
- * 依据：《docs/2026-09-04_gesture-interaction-review.md》§6 统一交互规范
+ * 依据：《docs/archive/specs/2026-09-04_gesture-interaction-review.md》§6 统一交互规范
  *
  * 职责（报告 §6 事件规则，所有手势共用）：
  *   1. 触摸 identifier 跟踪；第二触点按下 → 立即中止当前手势；

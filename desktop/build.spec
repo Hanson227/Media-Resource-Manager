@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 
-# 平台范围：只出 Windows x64（见 docs/portable-lite.md「平台范围」）。
+# 平台范围：只出 Windows x64（见 docs/active/portable-lite.md「平台范围」）。
 if sys.maxsize <= 2 ** 32:
     raise SystemExit(
         "本项目只发 Windows x64：请用 64 位 Python 运行 pyinstaller（当前解释器是 32 位）。"

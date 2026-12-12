@@ -33,7 +33,7 @@ from app.utils import paths as app_paths  # noqa: E402
 
 # 抑制 OpenCV/FFmpeg 解码日志噪音；同时触发 HEIC 解码器注册。
 # 必须走 image_helpers.silence_ffmpeg_logs（CRT _putenv_s），
-# 直接改 os.environ 在 Windows 上传不进 cv2 的 DLL —— 见 docs/pitfalls.md。
+# 直接改 os.environ 在 Windows 上传不进 cv2 的 DLL —— 见 docs/active/pitfalls.md。
 from app.utils.image_helpers import ensure_heif_support, silence_ffmpeg_logs  # noqa: E402
 
 silence_ffmpeg_logs()

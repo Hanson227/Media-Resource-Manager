@@ -7,7 +7,7 @@
 `dedup_service` / `index_service` 收敛前的问题同一类）。因此把"扫描 + 落库"
 抽到这里，`ScanWorker` 只做信号转发。
 
-落库顺序（不可乱，详见 docs/pitfalls.md）：
+落库顺序（不可乱，详见 docs/active/pitfalls.md）：
     恢复自动排除记录 → 批量新增/更新文件 → 删除失效文件记录 → 排除空壳单元
     → 写扫描会话。判据变化必须与清理同源，否则会留下 "0 个 · 0 B" 空壳。
 """

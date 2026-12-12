@@ -469,7 +469,7 @@ class HashEngine:
 
         # 走 OpenCV 自带的 ONNX 推理接口，不再依赖 Caffe/Torch 加载器。
         # 旧实现用 cv2.dnn.readNetFromCaffe + readNetFromTorch，这两个 API 已在
-        # OpenCV 5 移除，导致人脸链路在 5.x 上整体静默失效（见 CLAUDE.md）。
+        # OpenCV 5 移除，导致人脸链路在 5.x 上整体静默失效（见 docs/active/heic.md）。
         # FaceDetectorYN/FaceRecognizerSF 需要 OpenCV >= 4.5.4，4.x/5.x 都可运行。
         if not (hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")):
             logger.warning(

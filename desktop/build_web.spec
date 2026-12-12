@@ -27,7 +27,7 @@ import os
 import sys
 from pathlib import Path
 
-# 平台范围：只出 Windows x64（见 docs/portable-lite.md「平台范围」）。
+# 平台范围：只出 Windows x64（见 docs/active/portable-lite.md「平台范围」）。
 # 32 位解释器会静默产出 x86 包，而项目已不再维护 32 位/ARM 分支，直接拒绝。
 if sys.maxsize <= 2 ** 32:
     raise SystemExit(
