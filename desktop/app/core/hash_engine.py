@@ -184,7 +184,10 @@ class HashEngine:
         """
         self._algorithms = algorithms
         self._registry = registry or create_default_registry(phash_size, dhash_size)
-        self._video_frame_interval = video_frame_interval
+        if video_frame_interval is None or int(video_frame_interval) <= 0:
+            logger.warning(f"无效的 video_frame_interval={video_frame_interval}，回退默认值 5 秒")
+            video_frame_interval = 5
+        self._video_frame_interval = int(video_frame_interval)
         self._face_enabled = face_detection_enabled
         # 打包后模型在 `_internal/models`，而配置里的相对 `models` 是相对 CWD —— 直接
         # 按相对路径找必然失败、人脸会在打包版里**静默失效**。统一经能力探测解析出
@@ -360,7 +363,7 @@ class HashEngine:
                 total_frames = 1
 
             duration_ms = int((total_frames / fps) * 1000)
-            interval_ms = self._video_frame_interval * 1000
+            interval_ms = max(1000, int(self._video_frame_interval) * 1000)
 
             # 每隔 interval_ms 提取一帧
             extracted = set()

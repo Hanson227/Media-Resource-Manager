@@ -31,6 +31,10 @@ class ThumbnailDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._thumb_size = config.thumbnail_max_size
 
+    def set_thumb_size(self, thumb_size: int) -> None:
+        """运行期热更新缩略图绘制尺寸。"""
+        self._thumb_size = thumb_size
+
     def paint(self, painter: QPainter, option: QStyleOptionViewItem,
               index) -> None:
         painter.save()

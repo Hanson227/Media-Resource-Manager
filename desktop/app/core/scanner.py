@@ -9,6 +9,7 @@
 """
 
 import os
+import stat
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,23 @@ MIN_FILES_FOR_LEAF_UNIT = 2
 
 MIN_DIRECT_MEDIA_FOR_CONTAINER = 2
 """容器单元直接媒体文件阈值：直接媒体 ≤ 该值且含独立子单元时，视为松散容器跳过。"""
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """判断路径是否为符号链接或 Windows NTFS 目录联接（Junction）。"""
+    try:
+        if os.path.islink(path):
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        if is_junction is not None and is_junction(path):
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    except OSError:
+        return False
+    return False
 
 
 # ============================================================
@@ -145,6 +163,11 @@ class MediaScanner:
         """
         self._extensions = extensions
         self._exclude_patterns = exclude_patterns
+        self._case_insensitive = (os.name == "nt")
+        self._exclude_patterns_norm = frozenset(
+            p.casefold() if self._case_insensitive else p
+            for p in exclude_patterns
+        )
         self._progress_callback = progress_callback
         self._cancelled = False
 
@@ -252,12 +275,25 @@ class MediaScanner:
     # 内部方法
     # ============================================================
 
-    def _filter_dirnames(self, dirnames: list[str]) -> list[str]:
-        """过滤排除列表和隐藏目录中的目录名。"""
-        return [
-            d for d in dirnames
-            if d not in self._exclude_patterns and not d.startswith('.')
-        ]
+    def _is_excluded_name(self, name: str) -> bool:
+        """判断目录/文件名是否属于隐藏或排除列表（Windows 大小写不敏感）。"""
+        if name.startswith('.'):
+            return True
+        key = name.casefold() if self._case_insensitive else name
+        return key in self._exclude_patterns_norm
+
+    def _filter_dirnames(
+        self, dirnames: list[str], parent: Optional[Path] = None
+    ) -> list[str]:
+        """过滤排除列表、隐藏目录与目录符号链接/Junction。"""
+        result: list[str] = []
+        for d in dirnames:
+            if self._is_excluded_name(d):
+                continue
+            if parent is not None and _is_link_or_junction(parent / d):
+                continue
+            result.append(d)
+        return result
 
     def _find_resource_units(self, root: Path) -> list[Path]:
         """自底向上找出所有包含媒体文件的文件夹，去掉嵌套的子单元。
@@ -271,10 +307,11 @@ class MediaScanner:
         """
         candidates: set[Path] = set()
 
-        for dirpath, dirnames, filenames in os.walk(str(root), topdown=False):
+        for dirpath, dirnames, filenames in os.walk(str(root), topdown=True):
             current = Path(dirpath)
-            # 排除隐藏目录和排除列表中的目录
-            if current.name in self._exclude_patterns or current.name.startswith('.'):
+            # 原地剪枝隐藏/排除/链接子树，避免扫入 .git 或环路内部
+            dirnames[:] = self._filter_dirnames(dirnames, current)
+            if current != root and self._is_excluded_name(current.name):
                 continue
             media_files_in_this_dir = [
                 f for f in filenames
@@ -315,7 +352,9 @@ class MediaScanner:
             try:
                 entries = list(c.iterdir())
                 has_subdirs = any(
-                    e.is_dir() and not e.name.startswith('.')
+                    e.is_dir()
+                    and not self._is_excluded_name(e.name)
+                    and not _is_link_or_junction(e)
                     for e in entries
                 )
                 if has_subdirs:
@@ -423,13 +462,13 @@ class MediaScanner:
 
         try:
             for dirpath, dirnames, filenames in os.walk(str(directory), topdown=True):
-                dirnames[:] = self._filter_dirnames(dirnames)
+                current = Path(dirpath)
+                dirnames[:] = self._filter_dirnames(dirnames, current)
                 # 跳过属于其他独立单元的子目录
                 dirnames[:] = [
                     d for d in dirnames
-                    if (Path(dirpath) / d) not in unit_paths
+                    if (current / d) not in unit_paths
                 ]
-                current = Path(dirpath)
                 for fname in filenames:
                     entry = current / fname
                     if is_media_file(entry, self._extensions):
@@ -467,8 +506,8 @@ class MediaScanner:
         （即所有媒体文件都直接位于 unit_path 下，不存在更深层的媒体子目录）
         """
         for dirpath, dirnames, filenames in os.walk(str(unit_path)):
-            dirnames[:] = self._filter_dirnames(dirnames)
             current = Path(dirpath)
+            dirnames[:] = self._filter_dirnames(dirnames, current)
             if current == unit_path:
                 continue  # 跳过单元目录自身，只看子目录
             if any(

@@ -1854,6 +1854,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "重置失败", f"数据库重置失败:\n{e}")
             logger.error(f"重置数据库失败: {e}")
 
+    def _propagate_config(self, new_config: AppConfig) -> None:
+        """将新配置热同步到树模型与缩略图网格视图。"""
+        if hasattr(self, "_tree_model") and self._tree_model is not None:
+            self._tree_model._config = new_config
+        if hasattr(self, "_grid_view") and self._grid_view is not None:
+            self._grid_view.apply_config(new_config)
+
     @Slot(object)
     def apply_external_config(self, new_config: AppConfig) -> None:
         """Web/API 侧改了配置（数据根、缓存目录、PIN）后同步到 GUI。
@@ -1863,6 +1870,7 @@ class MainWindow(QMainWindow):
         """
         old_pin = self._config.web_pin
         self._config = new_config
+        self._propagate_config(new_config)
         self._apply_thumbnail_cache_dir(new_config)
         if new_config.web_pin != old_pin:
             from app.api.server import _revoke_all_auth_tokens
@@ -1887,7 +1895,14 @@ class MainWindow(QMainWindow):
         # 数据位置/库换了：引擎已由切换方切好，这里要把界面从新库重新读一遍，
         # 否则树和网格还挂着旧库的单元 id（点开就是 404）。
         old_db = self._config.db_path
+        old_thumb_sig = (
+            self._config.thumbnail_max_size,
+            self._config.thumbnail_quality,
+            self._config.thumbnail_format,
+            str(self._config.thumbnail_cache_dir),
+        )
         self._config = new_config
+        self._propagate_config(new_config)
         # 持久化配置到磁盘（否则退出后密码等设置丢失）
         try:
             from app.utils import paths as app_paths
@@ -1925,6 +1940,14 @@ class MainWindow(QMainWindow):
             logger.info(f"数据位置已切换，界面已重新加载: {new_config.db_path}")
             self._status_bar.set_status("数据位置已切换")
         else:
+            new_thumb_sig = (
+                new_config.thumbnail_max_size,
+                new_config.thumbnail_quality,
+                new_config.thumbnail_format,
+                str(new_config.thumbnail_cache_dir),
+            )
+            if new_thumb_sig != old_thumb_sig and self._current_unit_id is not None:
+                self._on_reload_current_unit()
             self._status_bar.set_status("设置已保存")
 
     def _update_message_badge(self) -> None:

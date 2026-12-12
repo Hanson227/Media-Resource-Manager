@@ -42,6 +42,8 @@ class ThumbLoadWorker(QThread):
         self._visible_range = visible_range
         self._generator = ThumbnailGenerator(
             max_size=config.thumbnail_max_size,
+            format=config.thumbnail_format,
+            quality=config.thumbnail_quality,
         )
 
     def run(self) -> None:
@@ -64,8 +66,8 @@ class ThumbLoadWorker(QThread):
             if not fpath.is_file():
                 continue
 
-            cache_file = self._generator.get_thumbnail_path(fid, self._cache_dir)
-            if cache_file.exists():
+            cache_file = self._generator.valid_cache_path(fid, self._cache_dir, fpath)
+            if cache_file is not None:
                 self.thumb_ready.emit(fid, str(cache_file))
                 count += 1
             else:
@@ -97,6 +99,8 @@ class FolderPreviewWorker(QThread):
         self._cache_dir = Path(cache_dir)
         self._gen = ThumbnailGenerator(
             max_size=config.thumbnail_max_size,
+            format=config.thumbnail_format,
+            quality=config.thumbnail_quality,
         )
 
     def run(self) -> None:
@@ -412,7 +416,8 @@ class ThumbnailGridView(QListView):
         self.setWordWrap(True)
         self.setWrapping(True)
         self.setFlow(QListView.Flow.LeftToRight)
-        self.setItemDelegate(ThumbnailDelegate(config))
+        self._delegate = ThumbnailDelegate(config)
+        self.setItemDelegate(self._delegate)
         # ScrollPerPixel：连续平滑滚动；singleStep 设小让每齿移动更细腻
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(20)
@@ -452,6 +457,9 @@ class ThumbnailGridView(QListView):
             self._saved_scroll = 0
         self.setModel(self._file_model)  # 恢复文件模型
         self._reconnect_selection_signals()
+        ts = self._config.thumbnail_max_size
+        self.setIconSize(QSize(ts, ts))
+        self.setGridSize(QSize(ts + 28, ts + 62))
         try:
             with DatabaseManager.session() as session:
                 files = q.get_files_by_unit(session, unit_id)
@@ -504,6 +512,22 @@ class ThumbnailGridView(QListView):
             lambda row, path: self.model().add_thumb(row, QPixmap(path)) if self.model() is folder_model else None
         )
         self._folder_worker.start()
+
+    def apply_config(self, config: AppConfig) -> None:
+        """运行期热更新配置（缩略图尺寸/画质/缓存目录/间距），无需重启。"""
+        self._config = config
+        self._file_model._config = config
+        self._delegate.set_thumb_size(config.thumbnail_max_size)
+        ts = config.thumbnail_max_size
+        spacing = max(6, config.grid_spacing)
+        self.setIconSize(QSize(ts, ts))
+        if isinstance(self.model(), FolderCardModel):
+            self.setGridSize(QSize(ts + 24, ts + 52))
+        else:
+            self.setGridSize(QSize(ts + 28, ts + 62))
+        self.setSpacing(spacing)
+        self.doItemsLayout()
+        self.viewport().update()
 
     def clear(self) -> None:
         """清空视图。"""

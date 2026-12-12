@@ -129,7 +129,11 @@ class ThumbnailGenerator:
         if source_path is None:
             return None
         path = self.get_thumbnail_path(file_id, cache_dir)
-        if path.is_file() and self.is_cache_valid(path, source_path):
+        if path.is_file() and self.is_cache_valid(
+            path, source_path,
+            expected_max_size=self._max_size,
+            expected_quality=self._quality,
+        ):
             return path
         return None
 
@@ -162,7 +166,11 @@ class ThumbnailGenerator:
 
         with _gen_lock(file_id):
             # 检查缓存（同时校验源文件匹配）—— 锁内再查一次，避免并发重复生成
-            if cache_path.is_file() and self.is_cache_valid(cache_path, source_path):
+            if cache_path.is_file() and self.is_cache_valid(
+                cache_path, source_path,
+                expected_max_size=self._max_size,
+                expected_quality=self._quality,
+            ):
                 try:
                     with Image.open(cache_path) as im:
                         w, h = im.size
@@ -202,7 +210,11 @@ class ThumbnailGenerator:
 
             # 缓存元数据写入（生成后才写，确保sidecar与缩略图一致）
             try:
-                self._write_cache_meta(cache_path, source_path)
+                self._write_cache_meta(
+                    cache_path, source_path,
+                    max_size=self._max_size,
+                    quality=self._quality,
+                )
             except Exception as e:
                 logger.warning(f"写入缩略图元数据失败: {cache_path} - {e}")
 
@@ -265,18 +277,24 @@ class ThumbnailGenerator:
         return thumbnail_path.with_name(thumbnail_path.name + ".meta")
 
     @staticmethod
-    def is_cache_valid(thumbnail_path: Path, source_path: Path) -> bool:
+    def is_cache_valid(
+        thumbnail_path: Path,
+        source_path: Path,
+        expected_max_size: Optional[int] = None,
+        expected_quality: Optional[int] = None,
+    ) -> bool:
         """校验缓存是否**属于**该源文件且未过期（读 sidecar meta）。
 
-        判定分两步：
+        判定分三步：
 
         1. **归属（必须）**：meta.source_path 必须等于源路径。缓存文件名只带
            file_id，而 file_id 会被复用 —— 「工具 → 重置数据库」后 id 从 1 重新
            分配，删除最大 id 的记录后下一条也会拿到同一个 id。只凭文件名无法
            区分"这是不是这个文件的图"，归属不符一律视为无效。
-        2. **新鲜度（尽力）**：源文件可 stat 时再比对 mtime/size，捕捉"原地替换
-           了同名文件"。源不可达（盘未挂载、文件已删）时**跳过**第 2 步而不是
-           判无效 —— 否则离线媒体库会从"继续显示缓存缩略图"退化成"整页占位图"。
+        2. **离线放行**：源不可达（盘未挂载、文件已删）时**跳过**新鲜度与生成
+           参数校验 —— 否则离线媒体库会从"继续显示缓存缩略图"退化成"整页占位图"。
+        3. **在线新鲜度 + 生成参数**：源文件可 stat 时比对 mtime/size，以及
+           max_size/quality（改大缩略图尺寸或画质后自动按需重建）。
         """
         meta_path = ThumbnailGenerator._get_meta_path(thumbnail_path)
         if not meta_path.is_file():
@@ -289,21 +307,34 @@ class ThumbnailGenerator:
                 st = source_path.stat()
             except OSError:
                 return True  # 源不可达：归属正确就先沿用缓存
-            return (
-                meta.get("source_mtime") == st.st_mtime
-                and meta.get("source_size") == st.st_size
-            )
+            if (
+                meta.get("source_mtime") != st.st_mtime
+                or meta.get("source_size") != st.st_size
+            ):
+                return False
+            if expected_max_size is not None and meta.get("max_size") != expected_max_size:
+                return False
+            if expected_quality is not None and meta.get("quality") != expected_quality:
+                return False
+            return True
         except Exception:
             return False
 
     @staticmethod
-    def _write_cache_meta(thumbnail_path: Path, source_path: Path) -> None:
-        """写入缓存元数据 sidecar，记录源文件路径、mtime 和 size。"""
+    def _write_cache_meta(
+        thumbnail_path: Path,
+        source_path: Path,
+        max_size: Optional[int] = None,
+        quality: Optional[int] = None,
+    ) -> None:
+        """写入缓存元数据 sidecar，记录源文件路径、mtime、size 与生成参数。"""
         st = source_path.stat()
         meta = {
             "source_path": str(source_path),
             "source_mtime": st.st_mtime,
             "source_size": st.st_size,
+            "max_size": max_size,
+            "quality": quality,
         }
         meta_path = ThumbnailGenerator._get_meta_path(thumbnail_path)
         # sidecar 也原子写：Web/GUI 读到半截 JSON 会判定缓存无效并触发重复生成

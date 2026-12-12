@@ -8657,6 +8657,269 @@ def test_desktop_navigation_rail():
         window.close()
 
 
+def test_scanner_prune_case_and_links():
+    """测试 44: 扫描器原地剪枝隐藏/排除子树、Windows 大小写无关与目录链接跳过。"""
+    section("测试 44: 扫描器剪枝、大小写与目录链接跳过")
+    import shutil
+    import subprocess
+    tmp = Path(tempfile.mkdtemp(prefix="scan_prune_"))
+    link_dir = tmp / "LinkToNormal"
+    try:
+        normal = tmp / "NormalUnit"
+        normal.mkdir(parents=True)
+        for name in ("a.jpg", "b.jpg"):
+            Image.new("RGB", (20, 20), (10, 20, 30)).save(normal / name)
+
+        # 1) 隐藏目录内深层嵌套目录不应泄漏为单元
+        hidden_sub = tmp / ".git" / "objects" / "sub"
+        hidden_sub.mkdir(parents=True)
+        for name in ("c.jpg", "d.jpg"):
+            Image.new("RGB", (20, 20), (30, 40, 50)).save(hidden_sub / name)
+
+        # 2) Windows 排除模式大小写不敏感 + 子树剪枝
+        ex_lower = tmp / "$recycle.bin" / "nested"
+        ex_lower.mkdir(parents=True)
+        for name in ("e.jpg", "f.jpg"):
+            Image.new("RGB", (20, 20), (50, 60, 70)).save(ex_lower / name)
+
+        ex_mixed = tmp / "skipdir" / "nested"
+        ex_mixed.mkdir(parents=True)
+        for name in ("g.jpg", "h.jpg"):
+            Image.new("RGB", (20, 20), (70, 80, 90)).save(ex_mixed / name)
+
+        # 3) 目录链接（Junction / symlink）跳过
+        junction_created = False
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_dir), str(normal)],
+                capture_output=True, text=True,
+            )
+            junction_created = (res.returncode == 0 and link_dir.exists())
+        if not junction_created:
+            try:
+                os.symlink(normal, link_dir, target_is_directory=True)
+                junction_created = link_dir.exists()
+            except OSError:
+                junction_created = False
+
+        scanner = MediaScanner(
+            extensions=frozenset({".jpg"}),
+            exclude_patterns=frozenset({"$RECYCLE.BIN", "SkipDir"}),
+        )
+        scan_res = scanner.scan_root(tmp)
+        unit_names = sorted(u.name for u in scan_res.units)
+        check("仅扫描到 NormalUnit（隐藏子树被剪枝）", unit_names == ["NormalUnit"])
+        if os.name == "nt":
+            check("Windows 排除目录大小写不敏感跳过", "$recycle.bin" not in str(unit_names).lower() and "nested" not in unit_names)
+        if junction_created:
+            check("目录链接/Junction 被跳过且不重复入库",
+                  "LinkToNormal" not in unit_names and scan_res.total_files == 2)
+    finally:
+        if link_dir.exists() or os.path.islink(link_dir):
+            try:
+                os.rmdir(link_dir)
+            except OSError:
+                try:
+                    link_dir.unlink()
+                except OSError:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_hash_engine_invalid_video_interval():
+    """测试 45: 视频抽帧步长 <= 0 时自动回退，不抛 range(..., 0) 异常。"""
+    section("测试 45: 视频抽帧步长边界保护")
+    import shutil
+    from unittest.mock import patch
+    from app.services.index_service import _detect_faces_for_file
+
+    e0 = HashEngine(video_frame_interval=0)
+    en = HashEngine(video_frame_interval=-3)
+    check("video_frame_interval=0 自动回退为 5", e0._video_frame_interval == 5)
+    check("video_frame_interval=-3 自动回退为 5", en._video_frame_interval == 5)
+
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        check("cv2/numpy 可用", False)
+        return
+
+    tmp = Path(tempfile.mkdtemp(prefix="vhash_int_"))
+    try:
+        video = tmp / "bright.avi"
+        writer = cv2.VideoWriter(
+            str(video), cv2.VideoWriter_fourcc(*"MJPG"), 5.0, (64, 48)
+        )
+        for _ in range(10):
+            writer.write(np.full((48, 64, 3), 180, dtype=np.uint8))
+        writer.release()
+
+        # 即使内部属性被直接篡改为 0，extract_video_frames 也不得因 step=0 返回空
+        e_forced = HashEngine(video_frame_interval=5)
+        e_forced._video_frame_interval = 0
+        frames = e_forced.extract_video_frames(video)
+        check("内部步长为 0 时仍能安全提取视频帧哈希", len(frames) >= 1)
+
+        seen_intervals = []
+        class _StubFaceEngine:
+            def extract_video_faces(self, path, interval_sec=5, max_frames=10):
+                seen_intervals.append(interval_sec)
+                return []
+
+        _detect_faces_for_file(
+            _StubFaceEngine(), video, "video",
+            AppConfig(video_frame_interval_sec=-2),
+        )
+        check("index_service 拦截负 video_frame_interval_sec", seen_intervals == [5])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_thumbnail_meta_params_and_grid_cache():
+    """测试 46: 缩略图 .meta 校验 max_size/quality，离线放行，桌面网格走归属校验。"""
+    section("测试 46: 缩略图参数缓存校验与桌面网格一致性")
+    import json as _json
+    import shutil
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from app.api.server import create_app
+    from app.ui.right_panel.thumbnail_grid import ThumbLoadWorker
+
+    tmp = Path(tempfile.mkdtemp(prefix="thumb_param_"))
+    unit_id = None
+    try:
+        unit_dir = tmp / "单元"
+        unit_dir.mkdir(parents=True)
+        src = unit_dir / "big.jpg"
+        old_src = unit_dir / "old_owner.jpg"
+        Image.new("RGB", (240, 240), (0, 0, 255)).save(src)
+        Image.new("RGB", (240, 240), (255, 0, 0)).save(old_src)
+        cache_dir = tmp / "thumbs"
+        cache_dir.mkdir(parents=True)
+
+        gen64 = ThumbnailGenerator(max_size=64, quality=70)
+        info1 = gen64.generate(src, cache_dir, file_id=5001)
+        meta1 = _json.loads(
+            (cache_dir / "5001_thumb.jpg.meta").read_text(encoding="utf-8")
+        )
+        check("缩略图 .meta 记录 max_size=64 和 quality=70",
+              meta1.get("max_size") == 64 and meta1.get("quality") == 70)
+        check("同参数命中缓存", gen64.valid_cache_path(5001, cache_dir, src) is not None)
+
+        gen128 = ThumbnailGenerator(max_size=128, quality=70)
+        check("调大 max_size 后旧缓存失效（返回 None）",
+              gen128.valid_cache_path(5001, cache_dir, src) is None)
+        info2 = gen128.generate(src, cache_dir, file_id=5001)
+        check("重建后缩略图边长变为 128", max(info2.width, info2.height) == 128)
+
+        gen_q92 = ThumbnailGenerator(max_size=128, quality=92)
+        check("变更 quality 后旧缓存失效（返回 None）",
+              gen_q92.valid_cache_path(5001, cache_dir, src) is None)
+
+        # 模拟老版本 .meta 缺失 max_size/quality 字段
+        meta_path = cache_dir / "5001_thumb.jpg.meta"
+        old_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+        old_meta.pop("max_size", None)
+        old_meta.pop("quality", None)
+        meta_path.write_text(_json.dumps(old_meta), encoding="utf-8")
+        check("在线时老 .meta 缺失参数触发按需重建",
+              gen128.valid_cache_path(5001, cache_dir, src) is None)
+
+        # 离线时不退化：源文件移除后仍命中旧缓存
+        src_offline = unit_dir / "offline.jpg"
+        Image.new("RGB", (200, 200), (0, 200, 0)).save(src_offline)
+        gen64.generate(src_offline, cache_dir, file_id=5002)
+        src_offline.unlink()
+        check("源文件离线时参数不匹配也保留缓存",
+              gen128.valid_cache_path(5002, cache_dir, src_offline) is not None)
+
+        # API 层：改 max_size 后返回新尺寸图
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp))
+            unit = q.create_unit(session, str(unit_dir), "单元", root.id,
+                                 file_count=1, total_size=src.stat().st_size)
+            unit_id = unit.id
+            mf = q.insert_media_file(
+                session, path=str(src), filename=src.name,
+                extension=".jpg", media_type="image",
+                size_bytes=src.stat().st_size, resource_unit_id=unit.id,
+            )
+            fid = mf.id
+
+        c64 = TestClient(create_app(AppConfig().with_updates(
+            thumbnail_cache_dir=cache_dir, thumbnail_max_size=64, thumbnail_quality=75,
+        )))
+        r64 = c64.get(f"/api/files/{fid}/thumbnail")
+        check("API 按 64px 生成缩略图",
+              r64.status_code == 200 and max(Image.open(io.BytesIO(r64.content)).size) == 64)
+
+        c128 = TestClient(create_app(AppConfig().with_updates(
+            thumbnail_cache_dir=cache_dir, thumbnail_max_size=128, thumbnail_quality=75,
+        )))
+        r128 = c128.get(f"/api/files/{fid}/thumbnail")
+        check("API 调大 thumbnail_max_size 后重新生成 128px",
+              r128.status_code == 200 and max(Image.open(io.BytesIO(r128.content)).size) == 128)
+
+        # 桌面端 ThumbLoadWorker 必须校验归属，不能直接按 cache_file.exists() 放行旧图
+        ThumbnailGenerator(max_size=64, quality=80).generate(old_src, cache_dir, file_id=fid)
+        worker = ThumbLoadWorker(
+            [{"id": fid, "path": str(src)}],
+            cache_dir,
+            AppConfig().with_updates(thumbnail_cache_dir=cache_dir, thumbnail_max_size=64, thumbnail_quality=80),
+        )
+        emitted = []
+        worker.thumb_ready.connect(lambda _fid, p: emitted.append((_fid, p)))
+        worker.run()
+        check("ThumbLoadWorker 触发发射缩略图", len(emitted) == 1)
+        if emitted:
+            loaded_img = Image.open(emitted[0][1]).convert("RGB")
+            r, g, b = loaded_img.getpixel((loaded_img.size[0] // 2, loaded_img.size[1] // 2))
+            check(f"ThumbLoadWorker 重建正确归属图片（蓝>红）: RGB=({r},{g},{b})", b > r)
+    finally:
+        with DatabaseManager.session() as session:
+            if unit_id is not None:
+                q.delete_resource_unit(session, unit_id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_mainwindow_settings_hot_reload_grid():
+    """测试 47: 修改设置后桌面端树模型与缩略图网格配置热更新生效。"""
+    section("测试 47: 桌面配置热更新网格参数")
+    from PySide6.QtCore import QSize
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from app.ui.main_window import MainWindow
+    from app.ui.right_panel.thumbnail_grid import ThumbnailGridModel, ThumbnailGridView
+
+    cfg1 = AppConfig(thumbnail_max_size=256, thumbnail_quality=80, grid_spacing=8)
+    cfg2 = AppConfig(thumbnail_max_size=160, thumbnail_quality=90, grid_spacing=12)
+    model = ThumbnailGridModel(cfg1)
+    view = ThumbnailGridView(model, cfg1)
+    check("ThumbnailGridView 具备 apply_config 方法", hasattr(view, "apply_config"))
+    if hasattr(view, "apply_config"):
+        view.apply_config(cfg2)
+        check("apply_config 更新 view._config", view._config.thumbnail_max_size == 160)
+        check("apply_config 更新 model._config", model._config.thumbnail_max_size == 160)
+        check("apply_config 更新 delegate._thumb_size", view._delegate._thumb_size == 160)
+        check("apply_config 更新 iconSize", view.iconSize() == QSize(160, 160))
+        check("apply_config 更新 gridSize", view.gridSize() == QSize(160 + 28, 160 + 62))
+        check("apply_config 更新 spacing", view.spacing() == 12)
+
+    window = MainWindow(cfg1)
+    try:
+        check("MainWindow 具备 _propagate_config 方法", hasattr(window, "_propagate_config"))
+        if hasattr(window, "_propagate_config"):
+            window._propagate_config(cfg2)
+            check("_propagate_config 同步 _tree_model._config",
+                  window._tree_model._config.thumbnail_max_size == 160)
+            check("_propagate_config 同步 _grid_view._config",
+                  window._grid_view._config.thumbnail_max_size == 160)
+    finally:
+        window.stop_background_workers()
+        window.close()
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -8823,6 +9086,10 @@ def main():
         test_desktop_navigation_rail()
         test_library_service_remove_root(temp_root)
         test_p0_regressions()
+        test_scanner_prune_case_and_links()
+        test_hash_engine_invalid_video_interval()
+        test_thumbnail_meta_params_and_grid_cache()
+        test_mainwindow_settings_hot_reload_grid()
 
     finally:
         # 清理数据库连接

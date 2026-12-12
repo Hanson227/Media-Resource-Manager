@@ -32,17 +32,22 @@ from app.core.thumbnail_generator import ThumbnailGenerator
 from app.db.engine import DatabaseManager
 from app.db import queries as q
 
-# 全局缩略图生成器（按 max_size + 格式缓存，尺寸/格式来自 config）
-_thumb_gens: dict[tuple[int, str], ThumbnailGenerator] = {}
+# 全局缩略图生成器（按 max_size + 格式 + 画质缓存，参数来自 config）
+_thumb_gens: dict[tuple[int, str, int], ThumbnailGenerator] = {}
 _DEFAULT_THUMB_SIZE = 256
+_DEFAULT_THUMB_QUALITY = 80
 
 
-def _get_thumb_gen(max_size: int, fmt: str = "jpg") -> ThumbnailGenerator:
-    """按配置尺寸与格式取缩略图生成器（避免硬编码 256/.jpg 忽略用户设置）。"""
-    key = (max_size, (fmt or "jpg").lower())
+def _get_thumb_gen(
+    max_size: int,
+    fmt: str = "jpg",
+    quality: int = _DEFAULT_THUMB_QUALITY,
+) -> ThumbnailGenerator:
+    """按配置尺寸、格式与画质取缩略图生成器（避免忽略用户设置）。"""
+    key = (max_size, (fmt or "jpg").lower(), int(quality))
     gen = _thumb_gens.get(key)
     if gen is None:
-        gen = ThumbnailGenerator(max_size=max_size, format=key[1])
+        gen = ThumbnailGenerator(max_size=max_size, format=key[1], quality=key[2])
         _thumb_gens[key] = gen
     return gen
 
@@ -186,7 +191,9 @@ def get_file_thumbnail(file_id: int, request: Request):
                 else _DEFAULT_THUMB_SIZE)
     fmt = ((cfg.thumbnail_format if cfg and cfg.thumbnail_format else "jpg")
            or "jpg").lower()
-    gen = _get_thumb_gen(max_size, fmt)
+    quality = (cfg.thumbnail_quality if cfg and cfg.thumbnail_quality
+               else _DEFAULT_THUMB_QUALITY)
+    gen = _get_thumb_gen(max_size, fmt, quality)
     media_type = "image/png" if fmt == "png" else "image/jpeg"
 
     unit_path: Path | None = None

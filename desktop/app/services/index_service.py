@@ -52,6 +52,15 @@ class IndexRunResult:
     """是否被取消。"""
 
 
+def _positive_int(val, default: int) -> int:
+    """将配置值转为正整数，非正数或非法值时回退默认值。"""
+    try:
+        n = int(val)
+        return n if n > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _detect_faces_for_file(engine: HashEngine, file_path: Path, media_type: str,
                            config=None):
     """对文件执行人脸检测。图片直接检测（全图），视频按定间隔多帧检测。
@@ -73,9 +82,11 @@ def _detect_faces_for_file(engine: HashEngine, file_path: Path, media_type: str,
     if media_type == "image":
         return engine.detect_faces(file_path)
 
-    interval = int(getattr(config, "video_frame_interval_sec", 5) or 5)
-    max_frames = int(getattr(config, "face_video_max_frames",
-                             FACE_VIDEO_MAX_FRAMES) or FACE_VIDEO_MAX_FRAMES)
+    interval = _positive_int(getattr(config, "video_frame_interval_sec", 5), 5)
+    max_frames = _positive_int(
+        getattr(config, "face_video_max_frames", FACE_VIDEO_MAX_FRAMES),
+        FACE_VIDEO_MAX_FRAMES,
+    )
     return engine.extract_video_faces(
         file_path, interval_sec=interval, max_frames=max_frames)
 
@@ -140,9 +151,11 @@ def _rescan_faces_for_file(engine: HashEngine, fid: int, fpath: Path, config) ->
     证据数凭空翻倍）；版本号在写入成功后设置，中途失败的文件保持旧版本，
     下次补扫会重新处理（幂等）。
     """
-    interval = int(getattr(config, "video_frame_interval_sec", 5) or 5)
-    max_frames = int(getattr(config, "face_video_max_frames",
-                             FACE_VIDEO_MAX_FRAMES) or FACE_VIDEO_MAX_FRAMES)
+    interval = _positive_int(getattr(config, "video_frame_interval_sec", 5), 5)
+    max_frames = _positive_int(
+        getattr(config, "face_video_max_frames", FACE_VIDEO_MAX_FRAMES),
+        FACE_VIDEO_MAX_FRAMES,
+    )
     faces = engine.extract_video_faces(
         fpath, interval_sec=interval, max_frames=max_frames)
     with DatabaseManager.session() as session:
