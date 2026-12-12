@@ -337,6 +337,22 @@ def check_no_qt_connect_in_lifecycle_events() -> list[str]:
     return violations
 
 
+def check_single_send2trash_entry() -> list[str]:
+    allowed = {"desktop/app/services/file_ops.py"}
+    violations: list[str] = []
+    for path in _iter_py_files(APP_DIR):
+        rel = _rel(path)
+        if rel in allowed:
+            continue
+        tree = _parse_ast(path)
+        for lineno, mod, _ in _imported_modules_and_names(tree):
+            if mod == "send2trash" or mod.startswith("send2trash."):
+                violations.append(
+                    f"{rel}:{lineno} 禁止在 file_ops.py 之外直接导入 send2trash"
+                )
+    return violations
+
+
 INVARIANTS: list[tuple[str, Callable[[], list[str]]]] = [
     ("HEIC 解码注册唯一入口（仅 image_helpers.py 可导入 pillow_heif）", check_single_heif_registration_entry),
     ("core 层纯净性（无 Qt / DB / API / services 依赖）", check_core_layer_purity),
@@ -350,6 +366,7 @@ INVARIANTS: list[tuple[str, Callable[[], list[str]]]] = [
     ("Web 应用壳脚本顺序、sw.js 预缓存、手机两列 CSS 与 JS 语法", check_web_shell_sw_and_css_invariants),
     ("源码无 Git 合并冲突标记残留", check_no_git_conflict_markers),
     ("Qt 生命周期事件（resizeEvent 等）内禁止调用 .connect()", check_no_qt_connect_in_lifecycle_events),
+    ("删除/回收站唯一入口（仅 file_ops.py 可导入 send2trash）", check_single_send2trash_entry),
 ]
 
 
