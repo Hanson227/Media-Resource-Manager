@@ -148,6 +148,12 @@ def cleanup_missing_paths(root_ids: Optional[Sequence[int]] = None) -> tuple[int
                     logger.warning(
                         f"磁盘{volume_label(root.path)}未连接，保留全部记录: {root.path}")
                     continue
+                if detect_letter_change(root.path, allow_missing_root=True) is not None:
+                    logger.warning(
+                        f"疑似盘符变化（目录缺失但在其它卷找到真身），"
+                        f"保留根目录与全部单元不排除: {root.path}"
+                    )
+                    continue
                 logger.info(f"根目录已不存在，标记不参与扫描: {root.path}")
                 q.set_root_enabled(session, root.id, False)
                 cleaned_roots += 1
@@ -336,19 +342,17 @@ class MainWindow(QMainWindow):
 
     # ---- 页面骨架 -------------------------------------------------
 
-    def _page_shell(self, title: str, subtitle: str):
-        """非单元页的统一骨架：可滚动、内容最大宽度 1120 居中。"""
+    def _page_shell(self, title: str, subtitle: str, *, scrollable: bool = True):
+        """非单元页的统一骨架：内容最大宽度 1120 居中。
+
+        `scrollable=False` 用于自身内置 QScrollArea 的工作区（如查重页），
+        避免外层 AlignTop 滚动区把内层滚动区压扁到 sizeHint 高度。
+        """
         page = QWidget()
         page.setObjectName("sectionPage")
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-
-        scroll = QScrollArea()
-        scroll.setObjectName("pageScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         host = QWidget()
         host.setObjectName("pageHost")
@@ -362,7 +366,7 @@ class MainWindow(QMainWindow):
         content.setMaximumWidth(1120)
         self._page_contents.append(content)
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(8, 42, 8, 36)
+        layout.setContentsMargins(8, 42, 8, 36 if scrollable else 16)
         layout.setSpacing(18)
 
         title_label = QLabel(title)
@@ -374,10 +378,20 @@ class MainWindow(QMainWindow):
         layout.addWidget(subtitle_label)
         layout.addSpacing(6)
 
-        host_layout.addWidget(content, 0, Qt.AlignmentFlag.AlignTop)
-        host_layout.addStretch(1)
-        scroll.setWidget(host)
-        outer.addWidget(scroll)
+        if scrollable:
+            scroll = QScrollArea()
+            scroll.setObjectName("pageScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            host_layout.addWidget(content, 0, Qt.AlignmentFlag.AlignTop)
+            host_layout.addStretch(1)
+            scroll.setWidget(host)
+            outer.addWidget(scroll)
+        else:
+            host_layout.addWidget(content, 0)
+            host_layout.addStretch(1)
+            outer.addWidget(host, 1)
         return page, layout
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -494,6 +508,22 @@ class MainWindow(QMainWindow):
         action_row.addStretch(1)
         layout.addLayout(action_row)
 
+        self._library_broken_banner = QFrame()
+        self._library_broken_banner.setObjectName("staleBanner")
+        broken_row = QHBoxLayout(self._library_broken_banner)
+        broken_row.setContentsMargins(12, 8, 12, 8)
+        broken_row.setSpacing(10)
+        self._library_broken_label = QLabel("")
+        self._library_broken_label.setObjectName("staleBannerText")
+        self._library_broken_label.setWordWrap(True)
+        broken_row.addWidget(self._library_broken_label, 1)
+        self._library_repair_btn = QPushButton("修复媒体库路径")
+        self._library_repair_btn.setObjectName("primaryBtn")
+        self._library_repair_btn.clicked.connect(self._on_repair_paths)
+        broken_row.addWidget(self._library_repair_btn)
+        self._library_broken_banner.hide()
+        layout.addWidget(self._library_broken_banner)
+
         self._library_roots = QListWidget()
         self._library_roots.setObjectName("libraryRoots")
         self._library_roots.setMinimumHeight(120)
@@ -538,6 +568,32 @@ class MainWindow(QMainWindow):
         # 列表高度随条目数收缩，避免只有一两个根目录时留下大片空白。
         rows = max(1, len(roots))
         self._library_roots.setFixedHeight(min(340, 58 * rows + 8))
+
+        if hasattr(self, "_library_broken_banner"):
+            try:
+                from app.services import path_remap_service
+                broken = path_remap_service.find_broken_roots(with_candidates=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"检查媒体库失效路径跳过: {exc}")
+                broken = []
+            missing_roots = [r for r in broken if r.get("reason") == "path_missing"]
+            offline_roots = [r for r in broken if r.get("reason") == "volume_offline"]
+            if missing_roots:
+                self._library_broken_label.setText(
+                    f"检测到 {len(missing_roots)} 个媒体库路径不可达或盘符可能已变化；"
+                    "请勿重新扫描（会造成重复记录），请点击右侧按钮改库修复。"
+                )
+                self._library_repair_btn.show()
+                self._library_broken_banner.show()
+            elif offline_roots:
+                self._library_broken_label.setText(
+                    f"有 {len(offline_roots)} 个媒体库所在磁盘未连接，已保留全部记录；"
+                    "插入磁盘后刷新即可恢复。"
+                )
+                self._library_repair_btn.hide()
+                self._library_broken_banner.show()
+            else:
+                self._library_broken_banner.hide()
 
     def _on_library_root_activated(self, item: QListWidgetItem) -> None:
         path = item.data(Qt.ItemDataRole.UserRole + 1)
@@ -770,110 +826,23 @@ class MainWindow(QMainWindow):
     # ---- 真「查重」页（内嵌待处理列表 + 对比处置） ------------------
 
     def _build_dedup_page(self):
+        from app.ui.dedup.workspace import DedupWorkspaceWidget
+
         page, layout = self._page_shell(
             "查重",
-            "自动索引并按 MD5 / 视频帧 / 感知哈希比对；所有待处理结果与线索直接在此查看并处置。")
-
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
-        start_btn = QPushButton("开始查重")
-        start_btn.setObjectName("primaryBtn")
-        start_btn.setToolTip("执行查重（Ctrl+D）")
-        start_btn.clicked.connect(self._on_start_dedup)
-        action_row.addWidget(start_btn)
-
-        face_btn = QPushButton("重扫视频人脸")
-        face_btn.clicked.connect(self._on_rescan_faces)
-        action_row.addWidget(face_btn)
-
-        refresh_btn = QPushButton("刷新列表")
-        refresh_btn.clicked.connect(self._refresh_dedup_stats)
-        action_row.addWidget(refresh_btn)
-        action_row.addStretch(1)
-        layout.addLayout(action_row)
-
-        # 旧规则提示条
-        self._dedup_stale_banner = QFrame()
-        self._dedup_stale_banner.setObjectName("staleBanner")
-        stale_row = QHBoxLayout(self._dedup_stale_banner)
-        stale_row.setContentsMargins(12, 8, 12, 8)
-        stale_row.setSpacing(10)
-        self._dedup_stale_label = QLabel("")
-        self._dedup_stale_label.setObjectName("staleBannerText")
-        stale_row.addWidget(self._dedup_stale_label, 1)
-        recompute_btn = QPushButton("立即重算")
-        recompute_btn.clicked.connect(self._on_start_dedup)
-        stale_row.addWidget(recompute_btn)
-        self._dedup_stale_banner.hide()
-        layout.addWidget(self._dedup_stale_banner)
-
-        # 三个分栏标签
-        tab_row = QHBoxLayout()
-        tab_row.setSpacing(8)
-        self._dedup_tab_btns: dict[str, QPushButton] = {}
-        for key, label in (
-            ("duplicate", "疑似重复 (0)"),
-            ("related", "疑似相关 (0)"),
-            ("face", "同演员线索 (0)"),
-        ):
-            btn = QPushButton(label)
-            btn.setObjectName("dedupTabBtn")
-            btn.setCheckable(True)
-            btn.setChecked(key == self._dedup_tab)
-            btn.clicked.connect(lambda _=False, k=key: self._set_dedup_tab(k))
-            self._dedup_tab_btns[key] = btn
-            tab_row.addWidget(btn)
-        tab_row.addStretch(1)
-        layout.addLayout(tab_row)
-
-        # 内嵌结果表
-        self._dedup_table = QTableWidget(0, 5)
-        self._dedup_table.setHorizontalHeaderLabels(
-            ["单元 A", "单元 B", "重叠 / 线索", "匹配数", "状态"]
+            "自动索引并按 MD5 / 视频帧 / 感知哈希比对；所有待处理结果与线索直接在此分组查看、对比与合并处置。",
+            scrollable=False,
         )
-        self._dedup_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self._dedup_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self._dedup_table.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
-        self._dedup_table.setAlternatingRowColors(True)
-        self._dedup_table.verticalHeader().setVisible(False)
-        self._dedup_table.setMinimumHeight(340)
-        header = self._dedup_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self._dedup_table.cellDoubleClicked.connect(lambda *_: self._open_selected_dedup_row())
-        layout.addWidget(self._dedup_table, 1)
 
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-        compare_btn = QPushButton("对比处置")
-        compare_btn.setObjectName("primaryBtn")
-        compare_btn.clicked.connect(self._open_selected_dedup_row)
-        bottom_row.addWidget(compare_btn)
-
-        wl_btn = QPushButton("加入白名单")
-        wl_btn.clicked.connect(lambda: self._resolve_selected_dedup_row("whitelist"))
-        bottom_row.addWidget(wl_btn)
-
-        ignore_btn = QPushButton("忽略")
-        ignore_btn.clicked.connect(lambda: self._resolve_selected_dedup_row("ignore"))
-        bottom_row.addWidget(ignore_btn)
-        bottom_row.addStretch(1)
-        self._dedup_empty_hint = QLabel("")
-        self._dedup_empty_hint.setObjectName("pageHint")
-        bottom_row.addWidget(self._dedup_empty_hint)
-        layout.addLayout(bottom_row)
-
-        self._dedup_stat_labels: dict[str, QLabel] = {}
-        self._refresh_dedup_stats()
+        self._dedup_workspace = DedupWorkspaceWidget(self._config, self)
+        self._dedup_workspace.start_dedup_requested.connect(self._on_start_dedup_with_opts)
+        self._dedup_workspace.rescan_faces_requested.connect(self._on_rescan_faces_from_page)
+        self._dedup_workspace.open_unit_requested.connect(self._on_open_unit_from_dedup)
+        self._dedup_workspace.preview_requested.connect(self._on_show_preview_list)
+        self._dedup_workspace.resolve_pair_requested.connect(self._resolve_dedup_pair)
+        self._dedup_workspace.data_mutated.connect(self._on_dedup_data_mutated)
+        self._dedup_stale_banner = self._dedup_workspace.stale_banner
+        layout.addWidget(self._dedup_workspace, 1)
         return page
 
     @staticmethod
@@ -885,9 +854,8 @@ class MainWindow(QMainWindow):
 
     def _set_dedup_tab(self, tab_key: str) -> None:
         self._dedup_tab = tab_key
-        for k, btn in self._dedup_tab_btns.items():
-            btn.setChecked(k == tab_key)
-        self._reload_dedup_table()
+        if hasattr(self, "_dedup_workspace"):
+            self._dedup_workspace.set_tab(tab_key)
 
     def _refresh_dedup_badge(self) -> None:
         try:
@@ -899,217 +867,31 @@ class MainWindow(QMainWindow):
             logger.debug(f"刷新查重角标跳过: {e}")
 
     def _refresh_dedup_stats(self) -> None:
-        try:
-            with DatabaseManager.session() as session:
-                counts = q.count_dedup_results_by_level(session)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"加载查重统计失败: {e}")
-            return
+        self._refresh_dedup_badge()
+        if hasattr(self, "_dedup_workspace"):
+            self._dedup_workspace.refresh_stats()
 
-        if hasattr(self, "_dedup_tab_btns"):
-            self._dedup_tab_btns["duplicate"].setText(f"疑似重复 ({counts.get('duplicate', 0)})")
-            self._dedup_tab_btns["related"].setText(f"疑似相关 ({counts.get('related', 0)})")
-            self._dedup_tab_btns["face"].setText(f"同演员线索 ({counts.get('face_only', 0)})")
-
-        stale_n = int(counts.get("stale", 0))
-        if hasattr(self, "_dedup_stale_banner"):
-            if stale_n > 0:
-                self._dedup_stale_label.setText(
-                    f"有 {stale_n} 条未处置结果由旧规则计算，为避免误导已隐藏旧数字。"
-                )
-                self._dedup_stale_banner.show()
-            else:
-                self._dedup_stale_banner.hide()
-
-        pending = int(counts.get("duplicate", 0)) + int(counts.get("related", 0))
-        self._nav_rail.set_badge(2, pending)
-        self._reload_dedup_table()
-
-    def _reload_dedup_table(self) -> None:
-        if not hasattr(self, "_dedup_table"):
-            return
-        if self._dedup_tab == "duplicate":
-            level, evidence = "duplicate", None
-        elif self._dedup_tab == "face":
-            level, evidence = "related", "face"
-        else:
-            level, evidence = "related", "file"
-
-        rows_data: list[dict] = []
-        try:
-            with DatabaseManager.session() as session:
-                results, total = q.get_dedup_results_page(
-                    session, unresolved_only=True, page=1, per_page=200,
-                    level=level, evidence=evidence,
-                )
-                uids = set()
-                for dr in results:
-                    uids.add(dr.unit_a_id)
-                    uids.add(dr.unit_b_id)
-                units_map = {
-                    u.id: u for u in q.get_units_by_ids(session, list(uids))
-                } if uids else {}
-                for dr in results:
-                    ua = units_map.get(dr.unit_a_id)
-                    ub = units_map.get(dr.unit_b_id)
-                    files_a = int(dr.total_files_a or (ua.file_count if ua else 0) or 0)
-                    files_b = int(dr.total_files_b or (ub.file_count if ub else 0) or 0)
-                    stale = self._is_dedup_row_stale(dr, files_a, files_b)
-                    min_files = max(1, min(files_a, files_b))
-                    mc = int(dr.match_count or 0)
-                    rows_data.append({
-                        "id": dr.id,
-                        "unit_a_id": dr.unit_a_id,
-                        "unit_b_id": dr.unit_b_id,
-                        "unit_a_name": ua.name if ua else f"单元 {dr.unit_a_id}",
-                        "unit_b_name": ub.name if ub else f"单元 {dr.unit_b_id}",
-                        "match_count": mc,
-                        "files_a": files_a,
-                        "files_b": files_b,
-                        "overlap": mc / min_files,
-                        "stale": stale,
-                        "evidence_kind": dr.evidence_kind or "file",
-                        "match_level": dr.match_level or level,
-                    })
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"加载查重结果列表失败: {e}")
-            total = 0
-
-        self._dedup_rows = rows_data
-        self._dedup_table.setRowCount(len(rows_data))
-        for r, item in enumerate(rows_data):
-            a_it = QTableWidgetItem(item["unit_a_name"])
-            b_it = QTableWidgetItem(item["unit_b_name"])
-            a_it.setToolTip(item["unit_a_name"])
-            b_it.setToolTip(item["unit_b_name"])
-            if item["stale"]:
-                score_it = QTableWidgetItem("旧规则待重算")
-                cnt_it = QTableWidgetItem("—")
-                status_it = QTableWidgetItem("待重算")
-            elif item["evidence_kind"] == "face":
-                score_it = QTableWidgetItem("人脸线索")
-                cnt_it = QTableWidgetItem("—")
-                status_it = QTableWidgetItem("待查看")
-            else:
-                min_f = max(1, min(item["files_a"], item["files_b"]))
-                score_it = QTableWidgetItem(
-                    f"{item['match_count']}/{min_f} ({item['overlap'] * 100:.0f}%)"
-                )
-                cnt_it = QTableWidgetItem(str(item["match_count"]))
-                status_it = QTableWidgetItem("待处置")
-            for col, cell in enumerate((a_it, b_it, score_it, cnt_it, status_it)):
-                if col >= 2:
-                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self._dedup_table.setItem(r, col, cell)
-
-        if hasattr(self, "_dedup_empty_hint"):
-            if not rows_data:
-                self._dedup_empty_hint.setText("当前分栏暂无待处理记录")
-            elif total > len(rows_data):
-                self._dedup_empty_hint.setText(f"当前显示前 {len(rows_data)} / {total} 条")
-            else:
-                self._dedup_empty_hint.setText(f"共 {len(rows_data)} 条待处理")
-
-    def _current_dedup_row_data(self) -> Optional[dict]:
-        rows = self._dedup_table.selectionModel().selectedRows(0)
-        if not rows:
-            return None
-        idx = rows[0].row()
-        if 0 <= idx < len(self._dedup_rows):
-            return self._dedup_rows[idx]
-        return None
-
-    def _build_comparison_from_db(self, result_id: int):
-        """从数据库查重记录重建 UnitComparisonResult 以复用 DedupCompareDialog。"""
-        from app.core.dedup_engine import FileMatch, UnitComparisonResult
-        from app.db.models import MediaFile
-
-        with DatabaseManager.session() as session:
-            dr = q.get_dedup_by_id(session, result_id)
-            if not dr:
-                return None
-            ua = q.get_unit_by_id(session, dr.unit_a_id)
-            ub = q.get_unit_by_id(session, dr.unit_b_id)
-            matches = q.get_file_matches_for_result(session, result_id)
-            fids = {fm.file_a_id for fm in matches} | {fm.file_b_id for fm in matches}
-            path_map: dict[int, str] = {}
-            if fids:
-                for fid, fname in session.query(MediaFile.id, MediaFile.filename).filter(
-                    MediaFile.id.in_(list(fids))
-                ).all():
-                    path_map[fid] = fname
-
-            file_matches = []
-            face_hints = []
-            match_counts: dict[str, int] = {}
-            for fm in matches:
-                obj = FileMatch(
-                    file_a_id=fm.file_a_id,
-                    file_b_id=fm.file_b_id,
-                    file_a_path=path_map.get(fm.file_a_id, f"#{fm.file_a_id}"),
-                    file_b_path=path_map.get(fm.file_b_id, f"#{fm.file_b_id}"),
-                    match_type=fm.match_type,
-                    score=float(fm.similarity_score or 0.0),
-                    frame_support=int(fm.frame_support or 1),
-                )
-                if fm.match_type == MatchType.FACE.value:
-                    face_hints.append(obj)
-                else:
-                    file_matches.append(obj)
-                    match_counts[fm.match_type] = match_counts.get(fm.match_type, 0) + 1
-
-            files_a = int(dr.total_files_a or (ua.file_count if ua else 0) or 0)
-            files_b = int(dr.total_files_b or (ub.file_count if ub else 0) or 0)
-            min_f = max(1, min(files_a, files_b))
-            return UnitComparisonResult(
-                unit_a_id=dr.unit_a_id,
-                unit_b_id=dr.unit_b_id,
-                unit_a_name=ua.name if ua else f"单元 {dr.unit_a_id}",
-                unit_b_name=ub.name if ub else f"单元 {dr.unit_b_id}",
-                jaccard_similarity=float(dr.similarity_score or 0.0),
-                overlap_ratio=len(file_matches) / min_f,
-                file_matches=tuple(file_matches),
-                face_hints=tuple(face_hints),
-                level=dr.match_level or MatchLevel.DUPLICATE.value,
-                has_file_evidence=(dr.evidence_kind != "face"),
-                match_counts=match_counts,
-                total_files_a=files_a,
-                total_files_b=files_b,
-            )
+    @Slot(int)
+    def _on_open_unit_from_dedup(self, unit_id: int) -> None:
+        """从查重列表/详情点击单元名直接跳到「单元」页并打开该单元。"""
+        if unit_id > 0:
+            self._on_unit_double_clicked(unit_id)
 
     @Slot()
-    def _open_selected_dedup_row(self) -> None:
-        item = self._current_dedup_row_data()
-        if not item:
-            return
-        if item["stale"]:
-            QMessageBox.information(
-                self, "旧规则结果",
-                "该记录由旧版查重规则生成，请先点击「立即重算」或「开始查重」更新结论。",
-            )
-            return
-        comp = self._build_comparison_from_db(item["id"])
-        if comp is None:
-            self._refresh_dedup_stats()
-            return
-        from app.ui.dialogs.dedup_compare import DedupCompareDialog
-        dlg = DedupCompareDialog(comp, self._config, self)
-        dlg.keep_a_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "keep_a"))
-        dlg.keep_b_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "keep_b"))
-        dlg.whitelist_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "whitelist"))
-        dlg.ignore_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "ignore"))
-        dlg.exec()
-
-    def _on_dedup_dialog_action(self, dialog, unit_a: int, unit_b: int, resolution: str) -> None:
-        self._resolve_dedup_pair(unit_a, unit_b, resolution)
-        dialog.accept()
+    def _on_dedup_data_mutated(self) -> None:
+        """合并或删除独有文件后同步刷新查重角标、左侧文件夹树和当前单元。"""
+        self._refresh_dedup_badge()
+        try:
+            self._tree_view.refresh_model()
+            self._refresh_starred_badge()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"查重变更后刷新树跳过: {e}")
+        if self._current_unit_id is not None:
+            self._on_reload_current_unit()
 
     @Slot(str)
-    def _resolve_selected_dedup_row(self, resolution: str) -> None:
-        item = self._current_dedup_row_data()
-        if not item:
-            return
-        self._resolve_dedup_pair(item["unit_a_id"], item["unit_b_id"], resolution)
+    def _on_rescan_faces_from_page(self, scope: str) -> None:
+        self._on_rescan_faces(scope=scope or None)
 
     # ---- 工具页（收口：只留 6 个低频维护工具） --------------------
 
@@ -1379,6 +1161,7 @@ class MainWindow(QMainWindow):
         self._set_unit_subtitle("从左侧选择一个资源单元")
         self._right_footer.setText("0 个项目 | 共 0 B")
         self._status_bar.set_status("媒体库路径已修复，建议重新扫描一次")
+        self._reload_library_roots()
 
     # ============================================================
     # 文件夹树交互
@@ -1814,7 +1597,13 @@ class MainWindow(QMainWindow):
     # 查重流程
     # ============================================================
 
-    def _start_dedup_after_hash(self, unit_ids: list[int]) -> None:
+    def _start_dedup_after_hash(
+        self,
+        unit_ids: list[int],
+        *,
+        face_threshold: Optional[float] = None,
+        refine_faces: bool = True,
+    ) -> None:
         """哈希索引入口完成后的回调：启动真实查重。"""
         reply = QMessageBox.question(
             self, "确认查重",
@@ -1831,16 +1620,49 @@ class MainWindow(QMainWindow):
         self._status_bar.set_status("正在查重...")
         self._status_bar.set_progress(0, 0)
         self._status_bar.set_cancellable(True)
+        if hasattr(self, "_dedup_workspace"):
+            self._dedup_workspace.set_running(True, "正在比对资源单元…")
 
-        self._dedup_worker = DedupWorker(self._config, unit_ids)
+        self._dedup_worker = DedupWorker(
+            self._config,
+            unit_ids,
+            face_similarity_threshold=face_threshold,
+            refine_faces=refine_faces,
+        )
         self._dedup_worker.progress.connect(self._status_bar.set_progress)
+        self._dedup_worker.phase_changed.connect(
+            lambda txt: (
+                self._status_bar.set_status(txt),
+                self._dedup_workspace.set_running(True, txt)
+                if hasattr(self, "_dedup_workspace") else None,
+            )
+        )
         self._dedup_worker.duplicate_found.connect(self._on_duplicate_found)
         self._dedup_worker.finished.connect(self._on_dedup_finished)
         self._dedup_worker.error_occurred.connect(self._on_dedup_error)
         self._dedup_worker.start()
 
+    @Slot(float, bool)
+    def _on_start_dedup_with_opts(self, face_threshold: float, refine_faces: bool) -> None:
+        self._start_dedup_flow(face_threshold=face_threshold, refine_faces=refine_faces)
+
     @Slot()
     def _on_start_dedup(self) -> None:
+        """一键查重：沿用查重页当前选择的人脸阈值与精查开关。"""
+        if hasattr(self, "_dedup_workspace"):
+            self._start_dedup_flow(
+                face_threshold=self._dedup_workspace.selected_face_threshold(),
+                refine_faces=self._dedup_workspace.refine_faces_enabled(),
+            )
+        else:
+            self._start_dedup_flow()
+
+    def _start_dedup_flow(
+        self,
+        *,
+        face_threshold: Optional[float] = None,
+        refine_faces: bool = True,
+    ) -> None:
         """一键查重：先自动计算未索引文件的哈希+人脸，完成后自动进入查重。"""
         try:
             with DatabaseManager.session() as session:
@@ -1872,20 +1694,30 @@ class MainWindow(QMainWindow):
             self._status_bar.set_status(f"正在计算哈希索引（{unindexed_total} 个文件）...")
             self._status_bar.set_progress(0, 0)
             self._status_bar.set_cancellable(True)
+            if hasattr(self, "_dedup_workspace"):
+                self._dedup_workspace.set_running(True, f"正在计算哈希索引（{unindexed_total} 个文件）…")
 
             self._hash_worker = HashWorker(self._config)
             self._hash_worker.progress.connect(self._status_bar.set_progress)
             self._hash_worker.finished.connect(
-                lambda count: self._start_dedup_after_hash(unit_ids)
+                lambda count: self._start_dedup_after_hash(
+                    unit_ids, face_threshold=face_threshold, refine_faces=refine_faces
+                )
             )
             self._hash_worker.error_occurred.connect(
-                lambda e: self._status_bar.set_status(f"哈希错误: {e}")
+                lambda e: (
+                    self._status_bar.set_status(f"哈希错误: {e}"),
+                    self._dedup_workspace.set_running(False)
+                    if hasattr(self, "_dedup_workspace") else None,
+                )
             )
             self._hash_worker.start()
             return
 
         # 全部已索引 → 直接查重
-        self._start_dedup_after_hash(unit_ids)
+        self._start_dedup_after_hash(
+            unit_ids, face_threshold=face_threshold, refine_faces=refine_faces
+        )
 
     @Slot(object)
     def _on_duplicate_found(self, dup) -> None:
@@ -1909,6 +1741,8 @@ class MainWindow(QMainWindow):
             status += f", {face_only_count} 对同演员线索"
         self._status_bar.set_status(status)
         self._status_bar.hide_progress()
+        if hasattr(self, "_dedup_workspace"):
+            self._dedup_workspace.set_running(False)
         self._refresh_dedup_stats()
 
         if dup_count > 0 or related_count or face_only_count:
@@ -1925,6 +1759,8 @@ class MainWindow(QMainWindow):
         """查重失败：报错并收起进度与取消按钮。"""
         self._status_bar.set_status(f"查重错误: {msg}")
         self._status_bar.hide_progress()
+        if hasattr(self, "_dedup_workspace"):
+            self._dedup_workspace.set_running(False)
 
     def _resolve_dedup_pair(self, unit_a_id: int, unit_b_id: int, resolution: str) -> None:
         """按单元对处置查重结果（keep_a/keep_b/whitelist/ignore）。"""
@@ -1996,9 +1832,18 @@ class MainWindow(QMainWindow):
             return
         if current_index < 0:
             current_index = 0
+        self._on_show_preview_list(file_list, current_index)
 
+    @Slot(list, int)
+    def _on_show_preview_list(self, file_list: list[dict], current_index: int = 0) -> None:
+        """以 Quick Look 弹出给定文件列表（网格与查重详情共用）。"""
+        if not file_list:
+            return
+        from app.ui.dialogs.preview_dialog import QuickLookPreviewDialog
+
+        idx = current_index if 0 <= current_index < len(file_list) else 0
         dlg = QuickLookPreviewDialog(
-            file_list, current_index,
+            file_list, idx,
             seek_percent=self._config.preview_seek_percent,
             parent=self,
         )
@@ -2117,7 +1962,7 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     @Slot()
-    def _on_rescan_faces(self) -> None:
+    def _on_rescan_faces(self, scope: Optional[str] = None) -> None:
         """重扫视频人脸（定间隔多帧）—— 让"同演员"线索基于全片而不是中间一帧。
 
         只处理视频：图片的人脸检测本来就是全图检测。范围可选：
@@ -2144,27 +1989,40 @@ class MainWindow(QMainWindow):
 
         # 单帧约 82ms（长边 1280），这里按 10 帧/视频粗略估算
         est_min = max(1, round(pending * 10 * 0.082 / 60))
-        box = QMessageBox(self)
-        box.setWindowTitle("重扫视频人脸")
-        box.setText(
-            f"待重扫视频：{pending} 个（其中出现过人脸线索的候选 {candidates} 个）\n\n"
-            f"新策略：定间隔、均匀铺满全片、每个视频最多 "
-            f"{self._config.face_video_max_frames} 帧。\n"
-            f"旧数据只取了中间一帧，正脸不在中点就整片漏检、且结果不可复现。\n\n"
-            f"预计耗时：候选约 {max(1, round(candidates * 10 * 0.082 / 60))} 分钟，"
-            f"全部约 {est_min} 分钟。"
-        )
-        cand_btn = box.addButton("仅精查候选", QMessageBox.ButtonRole.AcceptRole)
-        all_btn = box.addButton("全部重扫", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is cand_btn:
-            scope = "candidates"
-        elif clicked is all_btn:
-            scope = "all"
+        if scope in ("all", "candidates"):
+            label = "全部待补扫视频" if scope == "all" else "候选视频"
+            est = est_min if scope == "all" else max(1, round(candidates * 10 * 0.082 / 60))
+            cnt = pending if scope == "all" else candidates
+            reply = QMessageBox.question(
+                self,
+                "重扫视频人脸",
+                f"将按多帧策略重扫 {cnt} 个{label}（预计约 {est} 分钟）。\n\n确定开始？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         else:
-            return
+            box = QMessageBox(self)
+            box.setWindowTitle("重扫视频人脸")
+            box.setText(
+                f"待重扫视频：{pending} 个（其中出现过人脸线索的候选 {candidates} 个）\n\n"
+                f"新策略：定间隔、均匀铺满全片、每个视频最多 "
+                f"{self._config.face_video_max_frames} 帧。\n"
+                f"旧数据只取了中间一帧，正脸不在中点就整片漏检、且结果不可复现。\n\n"
+                f"预计耗时：候选约 {max(1, round(candidates * 10 * 0.082 / 60))} 分钟，"
+                f"全部约 {est_min} 分钟。"
+            )
+            cand_btn = box.addButton("仅精查候选", QMessageBox.ButtonRole.AcceptRole)
+            all_btn = box.addButton("全部重扫", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is cand_btn:
+                scope = "candidates"
+            elif clicked is all_btn:
+                scope = "all"
+            else:
+                return
 
         self._cancel_all_workers()
         self._status_bar.set_status("正在重扫视频人脸...")
@@ -2242,11 +2100,13 @@ class MainWindow(QMainWindow):
             logger.error(f"重置数据库失败: {e}")
 
     def _propagate_config(self, new_config: AppConfig) -> None:
-        """将新配置热同步到树模型与缩略图网格视图。"""
+        """将新配置热同步到树模型、缩略图网格视图与查重工作区。"""
         if hasattr(self, "_tree_model") and self._tree_model is not None:
             self._tree_model._config = new_config
         if hasattr(self, "_grid_view") and self._grid_view is not None:
             self._grid_view.apply_config(new_config)
+        if hasattr(self, "_dedup_workspace") and self._dedup_workspace is not None:
+            self._dedup_workspace.update_config(new_config)
 
     @Slot(object)
     def apply_external_config(self, new_config: AppConfig) -> None:
@@ -2700,6 +2560,8 @@ class MainWindow(QMainWindow):
                     w.terminate()
                     w.wait()
         self._grid_view._cancel_all_workers()
+        if hasattr(self, "_dedup_workspace") and self._dedup_workspace is not None:
+            self._dedup_workspace.stop_workers()
 
     def stop_background_workers(self) -> None:
         """停止全部后台任务（退出流程与测试用）。"""

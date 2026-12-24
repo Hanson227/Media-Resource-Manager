@@ -10132,16 +10132,32 @@ def test_desktop_ui_redesign():
         win._unit_header.resizeEvent(QResizeEvent(QSize(500, 100), QSize(760, 80)))
         check("顶栏 500px 自动折两行", win._unit_header.is_wrapped())
 
-        # 真查重页：角标 + stale 旧数字屏蔽
+        # 真查重页：角标 + 分组折叠 + stale 旧数字屏蔽
+        from PySide6.QtWidgets import QLabel
         win._refresh_dedup_stats()
         check("查重侧栏角标显示待处理数", win._nav_rail._buttons[2].badge_count() >= 2)
         check("查重页 stale 提示条显示", not win._dedup_stale_banner.isHidden())
+        win._switch_page(2)
         win._set_dedup_tab("related")
-        stale_texts = [win._dedup_table.item(r, 2).text() for r in range(win._dedup_table.rowCount())]
-        check("旧规则记录在查重表显示「旧规则待重算」", "旧规则待重算" in stale_texts)
+        win._dedup_workspace.expand_group(ua.id)
+        app.processEvents()
+        check(
+            f"查重列表滚动区不被压扁（实际高度 {win._dedup_workspace._list_scroll.height()}px）",
+            win._dedup_workspace._list_scroll.height() >= 300,
+        )
+        stale_texts = [lbl.text() for lbl in win._dedup_workspace.findChildren(QLabel)]
+        check("旧规则记录在查重工作区显示「旧规则待重算」", any("旧规则待重算" in t for t in stale_texts))
         win._set_dedup_tab("duplicate")
-        dup_texts = [win._dedup_table.item(r, 2).text() for r in range(win._dedup_table.rowCount())]
-        check("重复记录在查重表显示文件重叠", any("9/10" in t for t in dup_texts))
+        win._dedup_workspace.expand_group(ua.id)
+        app.processEvents()
+        dup_texts = [lbl.text() for lbl in win._dedup_workspace.findChildren(QLabel)]
+        check("重复记录在查重工作区显示文件重叠", any("9/10" in t for t in dup_texts))
+        win._dedup_workspace.open_result(dr1_id)
+        app.processEvents()
+        check(
+            f"查重内嵌详情滚动区不被压扁（实际高度 {win._dedup_workspace.detail_widget._scroll.height()}px）",
+            win._dedup_workspace.detail_widget._scroll.height() >= 300,
+        )
         check("工具页已移除消息中心和重复人脸重扫", len(win._nav_cards) == 6)
     finally:
         win.stop_background_workers()
@@ -10152,6 +10168,271 @@ def test_desktop_ui_redesign():
             session.query(ResourceUnit).filter(ResourceUnit.library_root_id == rr.id).delete(synchronize_session=False)
             session.query(MediaLibraryRoot).filter(MediaLibraryRoot.id == rr.id).delete(synchronize_session=False)
     _ = datetime
+
+
+def test_startup_retry_and_letter_change_guard():
+    """回归：启动期插盘点「重试」不得误用回退后的本机绝对路径，且换盘符不误排除。"""
+    section("测试: 数据盘启动重试与换盘符保护")
+    import shutil
+    import types
+    from unittest.mock import patch
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    import main as desktop_main
+    from app.utils import paths as app_paths
+    from app.services import path_remap_service as remap
+    from app.ui.dialogs.data_location import DataLocationDialog
+    from app.ui.main_window import cleanup_missing_paths
+
+    if QApplication.instance() is None:
+        QApplication([])
+
+    tmp = Path(tempfile.mkdtemp(prefix="startup_retry_"))
+    try:
+        app_d = tmp / "app"
+        app_d.mkdir()
+        fake_root = tmp / "disk_root"
+        base_cfg = AppConfig().with_updates(
+            data_root=fake_root,
+            db_path=Path("data/media_manager.db"),
+            thumbnail_cache_dir=Path("data/.thumbnails"),
+        )
+        # 第一次解析：模拟数据盘尚未挂载 → missing_expected（db_path / thumb_dir 回退到 app_dir 绝对路径）
+        r1 = app_paths.ResolvedPaths(
+            app_dir=app_d,
+            data_root=None,
+            data_root_source=app_paths.SOURCE_MISSING,
+            data_root_id="",
+            expected_data_root=fake_root,
+            candidates=(),
+            db_path=(app_d / "data" / "media_manager.db").resolve(),
+            thumbnail_cache_dir=(app_d / "data" / ".thumbnails").resolve(),
+            pin_path=(app_d / "data" / ".web_pin").resolve(),
+            warnings=(),
+        )
+        check("首次解析未连接时标记 missing_expected",
+              r1.data_root_source == app_paths.SOURCE_MISSING)
+        # 模拟真实 main.py：用 apply_resolved_paths 构造出被绝对路径污染的 config
+        polluted_cfg = app_paths.apply_resolved_paths(base_cfg, r1)
+        check("污染后的 config.db_path 落在 app_dir 下",
+              str(polluted_cfg.db_path).startswith(str(app_d)))
+
+        # 现在"插回数据盘"：创建目录与 marker
+        (fake_root / "data").mkdir(parents=True)
+        app_paths.write_marker(fake_root)
+        opened_dbs = []
+        prompts = [True]  # 用户点「重试」
+
+        def _fake_resolve(cfg, explicit_data_root=None):
+            return app_paths.resolve_paths(
+                cfg, app_dir_override=app_d, explicit_data_root=explicit_data_root,
+                volumes=[tmp], create_marker=False,
+            )
+
+        ok, final_cfg, final_resolved = desktop_main._ensure_database_ready(
+            polluted_cfg, r1, None,
+            prompt=lambda *a: prompts.pop(0),
+            resolve=_fake_resolve,
+            apply_resolved=app_paths.apply_resolved_paths,
+            init=lambda db: opened_dbs.append(Path(db)),
+            migrate=lambda: None,
+            base_config=base_cfg,
+        )
+        expected_db = (fake_root / "data" / "media_manager.db").resolve()
+        expected_thumb = (fake_root / "data" / ".thumbnails").resolve()
+        check("插盘点重试后成功启动", ok is True and len(opened_dbs) == 1)
+        check(
+            f"重试后打开的是数据盘库而非本机旧库（实际={opened_dbs[0]} 期望={expected_db}）",
+            opened_dbs[0].resolve() == expected_db,
+        )
+        check("重试后缩略图缓存也回到数据盘",
+              Path(final_cfg.thumbnail_cache_dir).resolve() == expected_thumb)
+        check("重试后 resolved 标记为 configured",
+              final_resolved.data_root_source == app_paths.SOURCE_CONFIGURED)
+
+        # DataLocationDialog 点击「重新扫描」会重新调用 iter_marker_dirs
+        new_disk = tmp / "newly_plugged"
+        new_disk.mkdir()
+        app_paths.write_marker(new_disk)
+        dlg = DataLocationDialog(
+            base_cfg,
+            types.SimpleNamespace(expected_data_root=None, candidates=()),
+        )
+        with patch.object(app_paths, "iter_marker_dirs", return_value=[new_disk]) as mock_scan:
+            dlg._load_candidates(rescan=True)
+            check("重新扫描触发 iter_marker_dirs", mock_scan.called)
+        listed = [
+            str(dlg._list.item(i).data(Qt.ItemDataRole.UserRole) or "")
+            for i in range(dlg._list.count())
+        ]
+        check("重新扫描后列出新插盘数据根", str(new_disk) in listed)
+        dlg.deleteLater()
+
+        # cleanup_missing_paths：旧目录缺失、卷在线，但在另一卷找到换盘符真身 → 不停用不排除
+        missing_root_path = tmp / "missing_root_Guofu"
+        root_id = None
+        try:
+            with DatabaseManager.session() as session:
+                rr = q.add_library_root(session, str(missing_root_path))
+                root_id = rr.id
+                u = q.create_unit(session, str(missing_root_path / "u1"), "u1",
+                                  rr.id, file_count=1, total_size=0)
+                q.insert_media_file(
+                    session, path=str(missing_root_path / "u1" / "a.jpg"),
+                    filename="a.jpg", extension=".jpg", media_type="image",
+                    size_bytes=0, resource_unit_id=u.id,
+                )
+            with patch.object(
+                remap, "detect_letter_change",
+                return_value={"root_id": root_id, "path": str(missing_root_path), "candidates": []},
+            ) as mock_detect, patch("app.ui.main_window.volume_available", return_value=True):
+                cleaned_r, cleaned_u, _ = cleanup_missing_paths(root_ids=[root_id])
+                check("目录缺失时传 allow_missing_root=True 探测换盘符",
+                      mock_detect.called and mock_detect.call_args.kwargs.get("allow_missing_root") is True)
+                check("命中换盘符真身不停用根也不排除单元",
+                      cleaned_r == 0 and cleaned_u == 0)
+            with DatabaseManager.session() as session:
+                rr2 = q.get_root_by_id(session, root_id)
+                units2 = q.get_all_units_by_root(session, root_id)
+                check("数据库内根目录保持 enabled 且单元保持 active",
+                      bool(rr2 and rr2.enabled) and all(x.status == "active" for x in units2))
+        finally:
+            if root_id is not None:
+                with DatabaseManager.session() as session:
+                    q.remove_library_root(session, root_id)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_dedup_workspace_detail_and_merge():
+    """回归：桌面端查重工作区（分组/详情/人脸多帧线索/独有文件/合并微调）全链路。"""
+    section("测试: 桌面端查重工作区、详情与合并")
+    import shutil
+    from PySide6.QtWidgets import QApplication, QLabel
+    from app.ui.dedup.workspace import DedupWorkspaceWidget
+    from app.ui.dedup.merge_dialog import DedupMergeDialog
+    from app.services.merge_service import perform_merge_by_ids
+    from app.utils.constants import DEDUP_RESULT_VERSION
+
+    if QApplication.instance() is None:
+        QApplication([])
+
+    tmp = Path(tempfile.mkdtemp(prefix="dedup_ws_"))
+    root_id = None
+    try:
+        dir_a = tmp / "UnitA"
+        dir_b = tmp / "UnitB"
+        dir_c = tmp / "UnitC"
+        for d in (dir_a, dir_b, dir_c):
+            d.mkdir(parents=True)
+        # UnitA: 1 个重复文件 + 1 个独有文件；UnitB: 1 个重复文件 + 1 个独有文件
+        fa_dup = dir_a / "same_video.mp4"
+        fa_only = dir_a / "only_a.jpg"
+        fb_dup = dir_b / "same_video.mp4"
+        fb_only = dir_b / "only_b.jpg"
+        fc_face = dir_c / "face_c.jpg"
+        for f in (fa_dup, fa_only, fb_dup, fb_only, fc_face):
+            f.write_bytes(b"test-media-bytes")
+
+        with DatabaseManager.session() as session:
+            rr = q.add_library_root(session, str(tmp))
+            root_id = rr.id
+            ua = q.create_unit(session, str(dir_a), "UnitA", rr.id, file_count=2, total_size=32)
+            ub = q.create_unit(session, str(dir_b), "UnitB", rr.id, file_count=2, total_size=32)
+            uc = q.create_unit(session, str(dir_c), "UnitC", rr.id, file_count=1, total_size=16)
+
+            mf_a_dup = q.insert_media_file(
+                session, path=str(fa_dup), filename=fa_dup.name, extension=".mp4",
+                media_type="video", size_bytes=16, resource_unit_id=ua.id)
+            q.insert_media_file(
+                session, path=str(fa_only), filename=fa_only.name, extension=".jpg",
+                media_type="image", size_bytes=16, resource_unit_id=ua.id)
+            mf_b_dup = q.insert_media_file(
+                session, path=str(fb_dup), filename=fb_dup.name, extension=".mp4",
+                media_type="video", size_bytes=16, resource_unit_id=ub.id)
+            mf_b_only = q.insert_media_file(
+                session, path=str(fb_only), filename=fb_only.name, extension=".jpg",
+                media_type="image", size_bytes=16, resource_unit_id=ub.id)
+            mf_c_face = q.insert_media_file(
+                session, path=str(fc_face), filename=fc_face.name, extension=".jpg",
+                media_type="image", size_bytes=16, resource_unit_id=uc.id)
+
+            dr_dup = q.upsert_dedup_result(
+                session, ua.id, ub.id, 0.5, 1, 2, 2, "md5",
+                match_level="duplicate", evidence_kind="file",
+                computed_version=DEDUP_RESULT_VERSION,
+            )
+            q.insert_file_match(session, dr_dup.id, mf_a_dup.id, mf_b_dup.id, 1.0, "md5")
+
+            dr_face = q.upsert_dedup_result(
+                session, ua.id, uc.id, 0.0, 0, 2, 1, "face",
+                match_level="related", evidence_kind="face",
+                computed_version=DEDUP_RESULT_VERSION,
+            )
+            q.insert_file_match(
+                session, dr_face.id, mf_a_dup.id, mf_c_face.id, 0.62, "face",
+                frame_support=3,
+            )
+            dr_dup_id, dr_face_id = dr_dup.id, dr_face.id
+            ua_id, ub_id = ua.id, ub.id
+            mf_b_dup_id, mf_b_only_id = mf_b_dup.id, mf_b_only.id
+
+        cfg = AppConfig().with_updates(thumbnail_cache_dir=tmp / ".thumbs")
+        ws = DedupWorkspaceWidget(cfg)
+        try:
+            # 验证分组与详情（重复）
+            ws.expand_group(ua_id)
+            check("打开内嵌重复详情成功", ws.open_result(dr_dup_id))
+            detail_labels = [lbl.text() for lbl in ws.detail_widget.findChildren(QLabel)]
+            check("详情展示真实文件名而非「文件 1」占位",
+                  any("same_video.mp4" in t for t in detail_labels)
+                  and not any(t.strip() == "文件 1" for t in detail_labels))
+            check("详情展示两侧独有文件 only_a.jpg / only_b.jpg",
+                  any("only_a.jpg" in t for t in detail_labels)
+                  and any("only_b.jpg" in t for t in detail_labels))
+
+            # 验证同演员线索默认展开且含多帧吻合文案
+            check("打开内嵌同演员详情成功", ws.open_result(dr_face_id))
+            face_labels = [lbl.text() for lbl in ws.detail_widget.findChildren(QLabel)]
+            check("同演员详情显示人脸相似与未计入提示",
+                  any("人脸相似" in t for t in face_labels)
+                  and any("未计入" in t for t in face_labels))
+            check("同演员详情显示多帧吻合 3 帧",
+                  any("多帧吻合 3 帧" in t for t in face_labels))
+
+            # 验证合并对话框（duplicate 默认勾选回收，取消勾选后产生 retain_matches 豁免）
+            ws.open_result(dr_dup_id)
+            dup_detail = ws.detail_widget.current_detail()
+            mdlg = DedupMergeDialog(dup_detail, cfg)
+            check("合并框默认 retain_matches 为空", len(mdlg.get_retain_matches()) == 0)
+            mdlg._match_checks[mf_b_dup_id].setChecked(False)
+            check("取消勾选后加入 retain_matches 豁免集合",
+                  mf_b_dup_id in mdlg.get_retain_matches())
+
+            # 实际执行合并（豁免重复文件 → 两侧文件全部移动到 UnitA，零删除）
+            outcome = perform_merge_by_ids(dr_dup_id, "a", mdlg.get_retain_matches(), cfg=cfg)
+            check("带豁免执行合并成功且零回收",
+                  outcome.success and outcome.trashed_count == 0 and outcome.moved_count == 2)
+            mdlg.deleteLater()
+            check("被并入侧独有文件已物理移动到 UnitA", (dir_a / "only_b.jpg").is_file())
+            with DatabaseManager.session() as session:
+                moved_row = q.get_file_by_id(session, mf_b_only_id)
+                check("独有文件数据库归属已切到 UnitA",
+                      moved_row is not None and moved_row.resource_unit_id == ua_id)
+        finally:
+            ws.stop_workers()
+            ws.deleteLater()
+    finally:
+        if root_id is not None:
+            with DatabaseManager.session() as session:
+                from app.db.models import DedupResult, MediaLibraryRoot, ResourceUnit
+                session.query(DedupResult).filter(
+                    DedupResult.unit_a_id.in_(
+                        session.query(ResourceUnit.id).filter(ResourceUnit.library_root_id == root_id)
+                    )
+                ).delete(synchronize_session=False)
+                q.remove_library_root(session, root_id)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
@@ -10338,6 +10619,8 @@ def main():
         test_volume_present_and_desktop_transcode_settings()
         test_delete_in_use_retry_and_open_range_chunk()
         test_desktop_ui_redesign()
+        test_startup_retry_and_letter_change_guard()
+        test_dedup_workspace_detail_and_merge()
 
     finally:
         # 清理数据库连接

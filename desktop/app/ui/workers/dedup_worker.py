@@ -30,21 +30,29 @@ class DedupWorker(QThread):
     """
 
     progress = Signal(int, int)
+    phase_changed = Signal(str)
     duplicate_found = Signal(object)
     finished = Signal(object)
     error_occurred = Signal(str)
 
     def __init__(self, config: AppConfig, unit_ids: list[int],
-                 parent: Optional[QThread] = None) -> None:
+                 parent: Optional[QThread] = None,
+                 *,
+                 face_similarity_threshold: Optional[float] = None,
+                 refine_faces: bool = True) -> None:
         """初始化查重线程。
 
         参数:
             config: 应用配置。
             unit_ids: 要参与比对的资源单元 ID 列表。
+            face_similarity_threshold: 覆盖人脸余弦阈值（None 时沿用配置）。
+            refine_faces: 是否先多帧精查候选视频人脸再重新比对。
         """
         super().__init__(parent)
         self._config = config
         self._unit_ids = unit_ids
+        self._face_similarity_threshold = face_similarity_threshold
+        self._refine_faces = bool(refine_faces)
         self._cancelled = False
 
     def run(self) -> None:
@@ -53,12 +61,27 @@ class DedupWorker(QThread):
             self.error_occurred.emit("已有查重任务正在运行，请稍后再试")
             return
         try:
+            face_phase_emitted = False
+
+            def _on_face_progress(cur: int, total: int) -> None:
+                nonlocal face_phase_emitted
+                if not face_phase_emitted:
+                    face_phase_emitted = True
+                    self.phase_changed.emit("正在多帧精查候选视频人脸...")
+                self.progress.emit(cur, total)
+
+            self.phase_changed.emit("正在比对资源单元...")
+            face_thresh = (
+                self._face_similarity_threshold
+                if self._face_similarity_threshold is not None
+                else self._config.face_similarity_threshold
+            )
             outcome = run_dedup_pipeline(
                 self._unit_ids,
                 threshold=self._config.jaccard_threshold,
                 phash_hamming_threshold=self._config.phash_hamming_threshold,
                 dhash_hamming_threshold=self._config.dhash_hamming_threshold,
-                face_similarity_threshold=self._config.face_similarity_threshold,
+                face_similarity_threshold=face_thresh,
                 face_enabled=self._config.face_detection_enabled,
                 related_min_matches=self._config.related_min_matches,
                 load_face=True,
@@ -66,11 +89,8 @@ class DedupWorker(QThread):
                 duplicate_found_callback=lambda dup: self.duplicate_found.emit(dup),
                 cancelled=lambda: self._cancelled,
                 config=self._config,
-                # 精查候选项：旧库的视频人脸是"只取中间一帧"扫出来的，
-                # 不先用多帧精查就会拿不准的线索下结论。候选集精查过之后
-                # 版本号即更新，后续查重会瞬间跳过（不是每次都花这几分钟）。
-                refine_faces=True,
-                face_progress_callback=lambda cur, total: self.progress.emit(cur, total),
+                refine_faces=self._refine_faces,
+                face_progress_callback=_on_face_progress,
             )
             self.finished.emit(outcome.session)
         except ValueError as e:

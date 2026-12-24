@@ -107,7 +107,7 @@ class DataLocationDialog(QDialog):
         self._browse_btn.clicked.connect(self._on_browse)
         actions.addWidget(self._browse_btn)
         self._rescan_btn = QPushButton("重新扫描")
-        self._rescan_btn.clicked.connect(self._load_candidates)
+        self._rescan_btn.clicked.connect(lambda: self._load_candidates(rescan=True))
         actions.addWidget(self._rescan_btn)
         actions.addStretch(1)
         layout.addLayout(actions)
@@ -124,7 +124,7 @@ class DataLocationDialog(QDialog):
     # 候选
     # ============================================================
 
-    def _load_candidates(self) -> None:
+    def _load_candidates(self, rescan: bool = False) -> None:
         self._list.clear()
         seen: List[str] = []
         expected = ""
@@ -133,9 +133,20 @@ class DataLocationDialog(QDialog):
         candidates: List[str] = []
         if expected:
             candidates.append(expected)
-        if self._resolved is not None:
+        if self._resolved is not None and not rescan:
             for candidate in getattr(self._resolved, "candidates", ()) or ():
                 candidates.append(str(candidate))
+        # 点击「重新扫描」或运行期无 resolved 快照时，实时扫描当前所有已连接卷
+        if rescan or self._resolved is None:
+            depth = getattr(
+                self._config, "data_root_search_depth",
+                app_paths.DEFAULT_DATA_ROOT_SEARCH_DEPTH,
+            )
+            try:
+                for found in app_paths.iter_marker_dirs(depth=depth):
+                    candidates.append(str(found))
+            except Exception as e:  # noqa: BLE001 — 扫盘失败不影响手动浏览
+                logger.warning(f"扫描数据根候选失败: {e}")
         # 配置里当前写的数据根即使盘没接也列出来，让用户看得到"原本在哪"
         cfg_root = getattr(self._config, "data_root", None)
         if cfg_root and str(cfg_root) not in candidates:

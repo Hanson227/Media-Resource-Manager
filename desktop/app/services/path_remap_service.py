@@ -307,6 +307,7 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
                          min_units: int = SUSPECT_MIN_UNITS,
                          max_existing_ratio: float = SUSPECT_MAX_EXISTING_RATIO,
                          min_match_ratio: float = SUSPECT_MIN_MATCH_RATIO,
+                         allow_missing_root: bool = False,
                          ) -> Optional[dict]:
     """判断"根目录看起来可达、其实整库内容不在"是不是换盘符造成的。
 
@@ -318,8 +319,10 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
     用户连一键改库的入口都找不到。
 
     判据（全部成立才报告，避免误伤"用户真的把内容删光了"）：
-      1. 根目录存在（正是 `find_broken_roots` 漏掉的那一类）；
-      2. 库里该根下有 ≥ `min_units` 个单元；
+      1. 根目录存在（正是 `find_broken_roots` 漏掉的那一类；若
+         `allow_missing_root=True`，则也允许对"旧盘在线但根目录已缺失"的根做
+         跨卷真身比对，防止启动清理误停用根/批量排除单元）；
+      2. 库里该根下有 ≥ `min_units` 个单元（`allow_missing_root` 时 ≥ 1）；
       3. 这些单元目录还在磁盘上的比例 ≤ `max_existing_ratio`；
       4. 其它卷上有同名/同相对路径目录，且**库里单元的相对路径在它下面大量
          存在**（≥ `min_match_ratio`）—— 这才说明那才是真身，而不是一个
@@ -333,7 +336,8 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
     if not root_str:
         return None
     root = Path(root_str)
-    if not root.is_dir():
+    root_exists = root.is_dir()
+    if not root_exists and not allow_missing_root:
         return None  # 真正的"路径不存在"走 find_broken_roots 原有分支
 
     with DatabaseManager.session() as session:
@@ -343,9 +347,10 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
         unit_paths = [u.path for u in q.get_all_units_by_root(session, root_row.id)]
         root_id = root_row.id
 
-    if len(unit_paths) < min_units:
+    required_units = 1 if (not root_exists and allow_missing_root) else min_units
+    if len(unit_paths) < required_units:
         return None
-    existing = sum(1 for p in unit_paths if Path(p).is_dir())
+    existing = sum(1 for p in unit_paths if Path(p).is_dir()) if root_exists else 0
     if existing > len(unit_paths) * max_existing_ratio:
         return None
 
@@ -361,7 +366,8 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
         if matched > best_matches:
             best_candidate, best_matches = candidate, matched
 
-    if best_candidate is None or best_matches < len(unit_paths) * min_match_ratio:
+    min_matched = max(1, len(unit_paths) * min_match_ratio) if (not root_exists and allow_missing_root) else len(unit_paths) * min_match_ratio
+    if best_candidate is None or best_matches < min_matched:
         return None
 
     missing = len(unit_paths) - existing

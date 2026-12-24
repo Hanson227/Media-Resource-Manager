@@ -709,3 +709,173 @@ QTableCornerButton::section {
     background: {{MANTLE}};
     border: none;
 }
+
+/* ---- 查重工作区（分组 / 子项 / 对比详情 / 分级提示） ---- */
+QFrame#dedupGroupCard {
+    background-color: {{CARD_BG}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 12px;
+}
+QFrame#dedupGroupCard:hover {
+    background-color: {{CARD_HOVER}};
+    border-color: {{ACCENT}};
+}
+QFrame#dedupSubCard {
+    background-color: {{SURFACE_0}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 10px;
+}
+QFrame#dedupDetailHeader {
+    background-color: {{CARD_BG}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 12px;
+}
+QFrame#dedupPairCard {
+    background-color: {{CARD_BG}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 10px;
+}
+QFrame#dedupPairCardHint {
+    background-color: {{SURFACE_1}};
+    border: 1px solid {{SURFACE_2}};
+    border-radius: 10px;
+}
+QLabel#dedupCover {
+    background-color: {{SURFACE_1}};
+    border: 1px solid {{SURFACE_2}};
+    border-radius: 8px;
+    color: {{SUBTEXT_0}};
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#dedupThumb {
+    background-color: {{SURFACE_1}};
+    border: 1px solid {{SURFACE_2}};
+    border-radius: 8px;
+    color: {{SUBTEXT_0}};
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#dedupThumb:hover {
+    border-color: {{ACCENT}};
+}
+QPushButton#dedupUnitLink {
+    background: transparent;
+    border: none;
+    color: {{ACCENT}};
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0px 2px;
+    text-align: left;
+}
+QPushButton#dedupUnitLink:hover {
+    color: {{ACCENT_HOVER}};
+    text-decoration: underline;
+}
+QPushButton#dedupCollapseBtn {
+    background-color: {{SURFACE_1}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 8px;
+    color: {{TEXT}};
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 12px;
+    text-align: left;
+}
+QPushButton#dedupCollapseBtn:hover {
+    background-color: {{CARD_HOVER}};
+    border-color: {{ACCENT}};
+}
+QLabel#dedupSectionTitle {
+    color: {{TEXT}};
+    font-size: 13px;
+    font-weight: 700;
+}
+QLabel#dedupScoreRed {
+    color: {{RED}};
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#dedupScoreAmber {
+    color: {{AMBER}};
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#dedupScoreBlue {
+    color: {{ACCENT}};
+    font-size: 22px;
+    font-weight: 700;
+}
+QLabel#dedupPill {
+    background-color: {{ACCENT_SOFT}};
+    color: {{ACCENT}};
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#dedupPillHint {
+    background-color: {{SURFACE_1}};
+    color: {{SUBTEXT_1}};
+    border: 1px solid {{SURFACE_2}};
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#dedupPillAmber {
+    background-color: {{AMBER_BG}};
+    color: {{AMBER}};
+    border: 1px solid {{AMBER_BORDER}};
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#dedupPillGreen {
+    background-color: rgba(22, 163, 74, 24);
+    color: {{GREEN}};
+    border: 1px solid rgba(22, 163, 74, 90);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QFrame#dedupInfoBlue {
+    background-color: {{ACCENT_SOFT}};
+    border: 1px solid {{SPLITTER_HOVER}};
+    border-radius: 10px;
+}
+QLabel#dedupInfoBlueText {
+    color: {{ACCENT}};
+    font-size: 12px;
+    font-weight: 600;
+}
+QFrame#dedupInfoGreen {
+    background-color: rgba(22, 163, 74, 24);
+    border: 1px solid rgba(22, 163, 74, 90);
+    border-radius: 10px;
+}
+QLabel#dedupInfoGreenText {
+    color: {{GREEN}};
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#dedupTabBtn {
+    background-color: {{SURFACE_1}};
+    border: 1px solid {{SHADOW_BORDER}};
+    border-radius: 8px;
+    color: {{SUBTEXT_1}};
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 14px;
+}
+QPushButton#dedupTabBtn:hover {
+    color: {{TEXT}};
+    border-color: {{ACCENT}};
+}
+QPushButton#dedupTabBtn:checked {
+    background-color: {{ACCENT}};
+    border-color: {{ACCENT}};
+    color: {{ACCENT_TEXT}};
+}

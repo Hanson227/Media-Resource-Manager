@@ -103,17 +103,25 @@ def _adopt_choice(decision, config, data_root_override, resolve, apply_resolved)
 
 def _ensure_database_ready(config, resolved, data_root_override, prompt,
                            resolve, apply_resolved,
-                           init=init_db, migrate=migrate_db):
+                           init=init_db, migrate=migrate_db,
+                           base_config=None):
     """确保数据库可用；数据盘没插时允许重试/换数据位置，而不是闪退。
 
     抽成纯函数（prompt/resolve/init 都可注入）便于测试：
     返回 (ok, config, resolved)。
+
+    `base_config` 为未展开相对路径的配置基线：首次解析失败（missing_expected）
+    时 `config.db_path` 会临时回退到应用目录绝对路径，重试必须基于 `base_config`
+    重新解析，否则插盘后点「重试」仍会沿用本机旧库的绝对路径。
 
     `prompt` 的返回值三态：
       True / 其它真值 → 重试（重新解析数据根）；
       False / None    → 退出；
       AppConfig 实例  → 用户选了新的数据位置，用它继续（不再退出）。
     """
+    from app.utils import paths as app_paths
+
+    retry_base = base_config if base_config is not None else config
     while True:
         if resolved.data_root is None:
             logger.error(
@@ -130,12 +138,13 @@ def _ensure_database_ready(config, resolved, data_root_override, prompt,
             if isinstance(decision, AppConfig):
                 config, resolved, data_root_override = _adopt_choice(
                     decision, config, data_root_override, resolve, apply_resolved)
+                retry_base = app_paths.relativize_for_config(decision)
                 continue
             if not decision:
                 logger.info("用户选择退出（数据盘未连接）")
                 return False, config, resolved
-            resolved = resolve(config, explicit_data_root=data_root_override)
-            config = apply_resolved(config, resolved)
+            resolved = resolve(retry_base, explicit_data_root=data_root_override)
+            config = apply_resolved(retry_base, resolved)
             continue
 
         try:
@@ -156,12 +165,13 @@ def _ensure_database_ready(config, resolved, data_root_override, prompt,
             if isinstance(decision, AppConfig):
                 config, resolved, data_root_override = _adopt_choice(
                     decision, config, data_root_override, resolve, apply_resolved)
+                retry_base = app_paths.relativize_for_config(decision)
                 continue
             if not decision:
                 logger.info("用户选择退出（数据库初始化失败）")
                 return False, config, resolved
-            resolved = resolve(config, explicit_data_root=data_root_override)
-            config = apply_resolved(config, resolved)
+            resolved = resolve(retry_base, explicit_data_root=data_root_override)
+            config = apply_resolved(retry_base, resolved)
 
 
 def _startup_data_prompt(title: str, text: str, informative: str,
@@ -293,10 +303,12 @@ def main() -> None:
     if not resolved.ok:
         logger.error(
             f"未找到数据盘上的数据根（期望: {resolved.expected_data_root}）；"
-            "已临时使用应用目录下的空库，插入数据盘后重启即可恢复")
+            "等待用户连接数据盘或选择数据位置")
     # 记住本次发现的数据根/身份（换盘符后才能认出"还是同一个数据盘"）。
     # 只更新数据根字段：db_path / thumbnail_cache_dir 保持相对形式，
     # 否则 config.json 会被钉死在当前盘符上（换机器/换盘即失效）。
+    persisted_root = original_root
+    persisted_id = original_id
     if ((config.data_root != original_root) or (config.data_root_id != original_id)
             or not config_path.exists()):
         try:
@@ -308,6 +320,8 @@ def main() -> None:
                     config_path,
                     omit=() if app_paths.read_explicit_profile(config_path)
                     else ("profile",))
+            persisted_root = config.data_root
+            persisted_id = config.data_root_id
             logger.info(f"已记住数据根: {config.data_root}")
         except OSError as e:
             logger.warning(f"配置写入失败: {e}")
@@ -320,9 +334,25 @@ def main() -> None:
         prompt=_startup_data_prompt,
         resolve=app_paths.resolve_paths,
         apply_resolved=app_paths.apply_resolved_paths,
+        base_config=base_config,
     )
     if not ok:
         return 1
+
+    # 重试或换盘符发现新数据根后，及时写回 config.json（保持相对路径与 profile 语义）
+    if ((config.data_root != persisted_root) or (config.data_root_id != persisted_id)
+            or not config_path.exists()):
+        try:
+            base_config.with_updates(
+                data_root=config.data_root,
+                data_root_id=config.data_root_id,
+                web_pin=config.web_pin).to_file(
+                    config_path,
+                    omit=() if app_paths.read_explicit_profile(config_path)
+                    else ("profile",))
+            logger.info(f"已记住数据根: {config.data_root}")
+        except OSError as e:
+            logger.warning(f"配置写入失败: {e}")
 
 
     # 启动后自动清理孤儿缩略图（DB 中已删除文件的残留缓存）
