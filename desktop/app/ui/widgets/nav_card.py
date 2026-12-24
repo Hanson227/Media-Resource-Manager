@@ -22,6 +22,7 @@ class NavCard(QFrame):
     def __init__(self, title: str, desc: str, icon_name: str = "folder",
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._icon_name = icon_name
         self.setObjectName("navCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -31,12 +32,11 @@ class NavCard(QFrame):
         row.setContentsMargins(16, 14, 14, 14)
         row.setSpacing(14)
 
-        icon_box = QLabel()
-        icon_box.setObjectName("navCardIcon")
-        icon_box.setFixedSize(38, 38)
-        icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_box.setPixmap(icon(icon_name, theme.ACCENT, 22).pixmap(22, 22))
-        row.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._icon_box = QLabel()
+        self._icon_box.setObjectName("navCardIcon")
+        self._icon_box.setFixedSize(38, 38)
+        self._icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self._icon_box, 0, Qt.AlignmentFlag.AlignVCenter)
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
@@ -50,10 +50,15 @@ class NavCard(QFrame):
         text_col.addWidget(desc_label)
         row.addLayout(text_col, 1)
 
-        chevron = QLabel()
-        chevron.setObjectName("navCardChevron")
-        chevron.setPixmap(icon("chevron", theme.OVERLAY_1, 18).pixmap(18, 18))
-        row.addWidget(chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._chevron = QLabel()
+        self._chevron.setObjectName("navCardChevron")
+        row.addWidget(self._chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """主题切换后按最新 token 重绘图标。"""
+        self._icon_box.setPixmap(icon(self._icon_name, theme.ACCENT, 22).pixmap(22, 22))
+        self._chevron.setPixmap(icon("chevron", theme.OVERLAY_1, 18).pixmap(18, 18))
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 — Qt 命名
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):

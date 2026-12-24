@@ -40,6 +40,12 @@ AUTO_EXCLUDE_REASONS = (ExcludeReason.AUTO_MISSING.value, ExcludeReason.AUTO_EMP
 """扫描自动排除的起因集合（除它之外的（含 NULL）一律不自动恢复）。"""
 
 
+class FolderRuleType(str, Enum):
+    """人工目录识别规则 —— 跨重扫持久化覆盖自动判定。"""
+    FORCE_UNIT = "force_unit"            # 锁定为整单元（吸纳其下子目录）
+    FORCE_CONTAINER = "force_container"  # 拆为分类目录（禁止自动合并子目录）
+
+
 class MatchType(str, Enum):
     """文件匹配类型。"""
     MD5 = "md5"              # 精确 MD5 匹配

@@ -20,7 +20,7 @@ from app.db.engine import DatabaseManager
 from app.db import queries as q
 from app.services.file_ops import volume_available, volume_label
 from app.utils.constants import ExcludeReason
-from app.ui.theme import SUBTEXT_0, TEXT
+from app.ui import theme
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ class ExcludedFoldersDialog(QDialog):
             "以下文件夹已被排除，不会参与扫描和查重：\n"
             "「自动排除」的是扫描判定内容消失时下的，内容回来会自动恢复；\n"
             "「手动排除」的保持到你在这里取消为止。")
-        header.setStyleSheet(f"color: {SUBTEXT_0}; padding: 4px;")
+        header.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 4px;")
         header.setWordWrap(True)
         layout.addWidget(header)
 
@@ -70,12 +70,6 @@ class ExcludedFoldersDialog(QDialog):
         # 支持多选：磁盘掉线一次会让整库进这里，逐个点不现实
         self._list_widget.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._list_widget.setStyleSheet(
-            f"QListWidget {{ background-color: #252530; color: {TEXT}; "
-            f"border: 1px solid #363648; border-radius: 6px; }}"
-            f"QListWidget::item {{ padding: 6px; }}"
-            f"QListWidget::item:selected {{ background-color: #363648; }}"
-        )
         layout.addWidget(self._list_widget)
 
         btn_layout = QHBoxLayout()
@@ -125,7 +119,7 @@ class ExcludedFoldersDialog(QDialog):
                     item.setData(Qt.ItemDataRole.UserRole, unit.id)
                     if not path_exists:
                         from PySide6.QtGui import QColor
-                        item.setForeground(QColor("#7c7c8a"))  # 灰色标记
+                        item.setForeground(QColor(theme.OVERLAY_0))
                     self._list_widget.addItem(item)
                 self._restore_btn.setEnabled(True)
                 self._restore_all_btn.setEnabled(True)

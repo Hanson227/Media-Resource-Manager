@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""缩略图委托 —— 卡片式单元格。
+"""缩略图委托 —— 现代双主题圆角卡片。
 
-设计：深色卡片 + 圆角缩略图 + 暖白文件名；选中时用黄铜描边，
-悬停时轻微提亮。避免默认 QListView 那种「一格一格的黑洞」。
+实时读取 app.ui.theme token，确保切换浅色/深色主题后即刻生效。
 """
 
 from __future__ import annotations
@@ -20,8 +19,8 @@ from app.ui import theme
 
 logger = logging.getLogger(__name__)
 
-_CARD_RADIUS = 9
-_THUMB_RADIUS = 6
+_CARD_RADIUS = 10
+_THUMB_RADIUS = 7
 
 
 class ThumbnailDelegate(QStyledItemDelegate):
@@ -45,21 +44,21 @@ class ThumbnailDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
-        # ---- 卡片底 ----
+        # ---- 卡片底与细边框 ----
         card_path = QPainterPath()
         card_path.addRoundedRect(QRectF(cell), _CARD_RADIUS, _CARD_RADIUS)
         if selected:
-            painter.fillPath(card_path, QColor(217, 164, 65, 34))
-        elif hovered:
-            painter.fillPath(card_path, QColor(theme.SURFACE_1))
-        else:
-            painter.fillPath(card_path, QColor(theme.SURFACE_0))
-
-        if selected:
-            painter.setPen(QPen(QColor(theme.ACCENT), 1.4))
+            r, g, b, a = theme.ACCENT_SELECTED_RGBA
+            painter.fillPath(card_path, QColor(r, g, b, a))
+            painter.setPen(QPen(QColor(theme.ACCENT), 1.6))
             painter.drawPath(card_path)
         elif hovered:
-            painter.setPen(QPen(QColor(theme.SURFACE_2), 1.0))
+            painter.fillPath(card_path, QColor(theme.CARD_HOVER))
+            painter.setPen(QPen(QColor(theme.OVERLAY_0), 1.0))
+            painter.drawPath(card_path)
+        else:
+            painter.fillPath(card_path, QColor(theme.CARD_BG))
+            painter.setPen(QPen(QColor(theme.SHADOW_BORDER), 1.0))
             painter.drawPath(card_path)
 
         # ---- 缩略图（圆角裁剪 + 居中裁切） ----
@@ -84,10 +83,11 @@ class ThumbnailDelegate(QStyledItemDelegate):
             painter.fillRect(thumb, QColor(theme.SURFACE_1))
             painter.setPen(QColor(theme.OVERLAY_1))
             font = QFont(option.font)
-            font.setPixelSize(12)
+            font.setPixelSize(11)
+            font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
             media_type = index.data(Qt.ItemDataRole.UserRole + 2) or ""
-            hint = {"video": "VIDEO", "folder": "DIR"}.get(media_type, "IMAGE")
+            hint = {"video": "VIDEO", "folder": "FOLDER"}.get(media_type, "IMAGE")
             painter.drawText(thumb, Qt.AlignmentFlag.AlignCenter, hint)
 
         # 视频角标：半透明圆角底 + 白色三角
@@ -96,7 +96,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
             badge = QRect(thumb.right() - 30, thumb.bottom() - 24, 24, 18)
             painter.setClipping(False)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 150))
+            painter.setBrush(QColor(0, 0, 0, 155))
             painter.drawRoundedRect(badge, 4, 4)
             painter.setBrush(QColor("#FFFFFF"))
             cx, cy = badge.center().x(), badge.center().y()
@@ -109,11 +109,11 @@ class ThumbnailDelegate(QStyledItemDelegate):
         painter.setClipping(False)
 
         # ---- 文件名 / 副标题 ----
-        text_top = thumb.bottom() + 9
+        text_top = thumb.bottom() + 8
         width = cell.width() - pad * 2
         font_name = QFont(option.font)
         font_name.setPixelSize(12)
-        font_name.setWeight(QFont.Weight.Medium)
+        font_name.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font_name)
         painter.setPen(QColor(theme.TEXT))
         fm = QFontMetrics(font_name)

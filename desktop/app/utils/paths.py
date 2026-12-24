@@ -129,19 +129,68 @@ def read_explicit_profile(config_path: Path) -> Optional[str]:
     return value if value in ("lite", "full") else None
 
 
+def _relative_under(target: Path, base: Path) -> Optional[Path]:
+    """若 target 位于 base 目录树内，返回相对路径；否则返回 None。
+
+    使用 resolve() 兜底，但先对两侧统一 normcase/normpath，避免 Windows 下
+    盘符大小写差异或目录尚不存在时误判。
+    """
+    t = Path(target)
+    if not t.is_absolute():
+        return None
+    try:
+        rel = t.resolve(strict=False).relative_to(Path(base).resolve(strict=False))
+        return rel
+    except (ValueError, OSError):
+        pass
+    t_norm = os.path.normpath(str(t))
+    b_norm = os.path.normpath(str(base))
+    t_cmp = os.path.normcase(t_norm)
+    b_cmp = os.path.normcase(b_norm)
+    if t_cmp == b_cmp:
+        return Path(".")
+    prefix = b_cmp if b_cmp.endswith(os.sep) else b_cmp + os.sep
+    if t_cmp.startswith(prefix):
+        return Path(t_norm[len(prefix):])
+    return None
+
+
+def relativize_for_config(config):
+    """落盘前把落在 data_root 内的 db_path / thumbnail_cache_dir 转回相对路径。
+
+    防止 apply_resolved_paths() 展开的绝对路径在保存任意设置时被固化进 config.json，
+    从而把配置钉死在当前盘符（换机器/换盘符即失效）。
+    显式放在 data_root 外部的自定义目录保持绝对路径不变。
+    """
+    data_root = getattr(config, "data_root", None)
+    if not data_root:
+        return config
+    updates = {}
+    for field_name in ("db_path", "thumbnail_cache_dir"):
+        val = getattr(config, field_name, None)
+        if not val:
+            continue
+        rel = _relative_under(Path(val), Path(data_root))
+        if rel is not None and rel != Path("."):
+            updates[field_name] = Path(rel.as_posix())
+    return config.with_updates(**updates) if updates else config
+
+
 def save_config_preserving_profile(config, config_path: Optional[Path] = None) -> str:
     """把配置写回 config.json，保留「profile 是否显式写过」的语义。
 
     **不凭空写 `profile`**：档位是入口/命令行决定的运行属性，不该被一次
     "改缩略图目录"的操作顺手固化 —— 否则便携版入口跑一次，共享的 config.json
     就永久变成轻量档了。GUI 设置保存与 HTTP API 设置保存共用本函数。
+    同时自动将位于 data_root 内的 db_path / thumbnail_cache_dir 还原为相对路径。
 
     返回错误说明（空串表示成功）。
     """
     path = Path(config_path) if config_path else default_config_path()
     omit = () if read_explicit_profile(path) else ("profile",)
+    to_save = relativize_for_config(config)
     try:
-        config.to_file(path, omit=omit)
+        to_save.to_file(path, omit=omit)
         return ""
     except OSError as e:
         logger.warning(f"配置写入失败: {e}")
@@ -638,9 +687,24 @@ def resolve_paths(
 
     # ---- 落地路径 ----
     path_base = data_root if data_root is not None else base_dir
-    db_path = _resolve_against(path_base, getattr(config, "db_path", Path("data/media_manager.db")))
-    thumb_dir = _resolve_against(
-        path_base, getattr(config, "thumbnail_cache_dir", Path("data/.thumbnails")))
+    raw_db_path = getattr(config, "db_path", Path("data/media_manager.db"))
+    raw_thumb_dir = getattr(config, "thumbnail_cache_dir", Path("data/.thumbnails"))
+    # 旧配置兜底：若盘符变化（auto-discovered）或命令行显式切换 data_root，
+    # 且 config.json 里残留旧 cfg_root 下的绝对路径，自动将后缀重映射到新 data_root。
+    if (
+        data_root is not None
+        and cfg_root is not None
+        and _norm(cfg_root) != _norm(data_root)
+        and source in (SOURCE_DISCOVERED, SOURCE_EXPLICIT)
+    ):
+        db_rel = _relative_under(Path(raw_db_path), cfg_root)
+        if db_rel is not None and db_rel != Path("."):
+            raw_db_path = db_rel
+        thumb_rel = _relative_under(Path(raw_thumb_dir), cfg_root)
+        if thumb_rel is not None and thumb_rel != Path("."):
+            raw_thumb_dir = thumb_rel
+    db_path = _resolve_against(path_base, raw_db_path)
+    thumb_dir = _resolve_against(path_base, raw_thumb_dir)
     pin_dir = (data_root / "data") if data_root is not None else (base_dir / "data")
     pin_path = pin_dir / ".web_pin"
 

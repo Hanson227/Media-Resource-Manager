@@ -273,6 +273,7 @@ def run_dedup_pipeline(
         f"跳过 {skipped_pairs} 对, 入库重复 {saved} 组 / 疑似相关 {related_saved} 对 / "
         f"同演员 {face_only_saved} 对, 清理陈旧 {pruned_stale} 条"
     )
+    DatabaseManager.checkpoint()
     return DedupRunResult(
         session=session_result, saved_count=saved, related_saved=related_saved,
         face_only_saved=face_only_saved, pruned_stale=pruned_stale,

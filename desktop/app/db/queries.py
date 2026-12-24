@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     MediaLibraryRoot, ResourceUnit, MediaFile, FaceVector,
     VideoFrame, DedupResult, DedupFileMatch, Message,
-    Whitelist, ScanSession, FileTag, FileTagMapping,
+    Whitelist, ScanSession, FileTag, FileTagMapping, FolderRule,
 )
 from app.utils.constants import (
     AUTO_EXCLUDE_REASONS, DEDUP_RESULT_VERSION, EvidenceKind, ExcludeReason,
@@ -154,14 +154,17 @@ def get_child_units(session: Session, parent_id: int) -> list[ResourceUnit]:
 def create_unit(session: Session, path: str, name: str, library_root_id: int,
                 is_manual: bool = False, file_count: int = 0,
                 total_size: int = 0,
-                content_modified_at: Optional[datetime] = None) -> ResourceUnit:
+                content_modified_at: Optional[datetime] = None,
+                is_loose: bool = False) -> ResourceUnit:
     """创建新的资源单元记录。
 
     content_modified_at: 单元内媒体文件的最新真实修改时间（None 表示未采集）。
+    is_loose: 是否为本层直连散落文件单元。
     """
     unit = ResourceUnit(
         path=path, name=name, library_root_id=library_root_id,
-        is_manual=is_manual, file_count=file_count, total_size=total_size,
+        is_manual=is_manual, is_loose=bool(is_loose),
+        file_count=file_count, total_size=total_size,
         content_modified_at=content_modified_at,
     )
     session.add(unit)
@@ -170,10 +173,11 @@ def create_unit(session: Session, path: str, name: str, library_root_id: int,
 
 
 def update_unit_stats(session: Session, unit_id: int, file_count: int, total_size: int,
-                      content_modified_at: Optional[datetime] = None) -> None:
+                      content_modified_at: Optional[datetime] = None,
+                      is_loose: Optional[bool] = None) -> None:
     """更新资源单元的文件统计信息。
 
-    content_modified_at 非 None 时一并更新（None 不覆盖已有值）。
+    content_modified_at / is_loose 非 None 时一并更新（None 不覆盖已有值）。
     """
     updates = {
         "file_count": file_count,
@@ -182,7 +186,86 @@ def update_unit_stats(session: Session, unit_id: int, file_count: int, total_siz
     }
     if content_modified_at is not None:
         updates["content_modified_at"] = content_modified_at
+    if is_loose is not None:
+        updates["is_loose"] = bool(is_loose)
     session.query(ResourceUnit).filter(ResourceUnit.id == unit_id).update(updates)
+
+
+def has_descendant_units(session: Session, folder_path: str,
+                         exclude_unit_id: Optional[int] = None) -> bool:
+    """检查库里是否存在严格位于 folder_path 之下的其他资源单元。"""
+    p = _normalize_prefix(folder_path).lower()
+    if not p:
+        return False
+    col = func.lower(ResourceUnit.path)
+    qry = session.query(ResourceUnit.id).filter(
+        or_(col.like(p + "\\%"), col.like(p + "/%"))
+    )
+    if exclude_unit_id is not None:
+        qry = qry.filter(ResourceUnit.id != exclude_unit_id)
+    return qry.first() is not None
+
+
+# ============================================================
+# 人工目录识别规则
+# ============================================================
+
+def _norm_rule_path(path: str) -> str:
+    """规范化规则路径（保留原盘符与大小写，去掉尾分隔符）。"""
+    text = str(path or "").strip()
+    p = Path(text)
+    if text and p.parent == p:
+        return text
+    return text.rstrip("\\/")
+
+
+def get_all_folder_rules(session: Session) -> list[FolderRule]:
+    """获取全部人工目录识别规则。"""
+    return session.query(FolderRule).order_by(FolderRule.path).all()
+
+
+def get_folder_rule_by_path(session: Session, path: str) -> Optional[FolderRule]:
+    """按路径查询目录识别规则（大小写不敏感）。"""
+    norm = _norm_rule_path(path).lower()
+    if not norm:
+        return None
+    return session.query(FolderRule).filter(func.lower(FolderRule.path) == norm).first()
+
+
+def get_folder_rules_under_root(session: Session, root_path: str) -> dict[str, str]:
+    """加载指定媒体库根目录（含自身）下的所有人工规则，返回 {path: rule_type}。"""
+    rows = session.query(FolderRule).filter(
+        _path_prefix_filter(FolderRule.path, root_path)
+    ).all()
+    return {r.path: r.rule_type for r in rows}
+
+
+def upsert_folder_rule(session: Session, path: str, rule_type: str,
+                       note: Optional[str] = None) -> FolderRule:
+    """新增或更新一条人工目录识别规则。"""
+    norm = _norm_rule_path(path)
+    existing = get_folder_rule_by_path(session, norm)
+    if existing is not None:
+        existing.rule_type = rule_type
+        if note is not None:
+            existing.note = note
+        existing.updated_at = datetime.now()
+        session.flush()
+        return existing
+    rule = FolderRule(path=norm, rule_type=rule_type, note=note)
+    session.add(rule)
+    session.flush()
+    return rule
+
+
+def delete_folder_rule(session: Session, path: str) -> bool:
+    """删除指定路径的人工目录识别规则（大小写不敏感）。"""
+    existing = get_folder_rule_by_path(session, path)
+    if existing is None:
+        return False
+    session.delete(existing)
+    session.flush()
+    return True
 
 
 def mark_unit_merged(session: Session, unit_id: int, parent_id: int) -> None:
@@ -1846,6 +1929,7 @@ _PATH_TABLES = (
     ("library_roots", MediaLibraryRoot, "path"),
     ("units", ResourceUnit, "path"),
     ("files", MediaFile, "path"),
+    ("folder_rules", FolderRule, "path"),
 )
 
 
@@ -1946,10 +2030,10 @@ def rebase_path_prefix(session: Session, old_prefix: str, new_prefix: str,
     new_prefix = _normalize_prefix(new_prefix)
     if not old_prefix or not new_prefix:
         return {"library_roots": 0, "units": 0, "unit_covers": 0,
-                "files": 0, "whitelist": 0}
+                "files": 0, "folder_rules": 0, "whitelist": 0}
     if old_prefix.lower() == new_prefix.lower():
         return {"library_roots": 0, "units": 0, "unit_covers": 0,
-                "files": 0, "whitelist": 0}
+                "files": 0, "folder_rules": 0, "whitelist": 0}
 
     # 改写表达式：SUBSTR(path, len(old)+1) 拼到 new 后面，保留原后缀大小写
     def _replacement(column):

@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from PySide6.QtCore import Qt, QSize, QTimer, QThread, Signal, Slot
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QMainWindow, QMenu, QSplitter, QWidget, QVBoxLayout,
     QHBoxLayout, QGridLayout, QStackedWidget, QListWidget, QListWidgetItem,
     QLabel, QMessageBox, QSystemTrayIcon, QApplication,
     QFileDialog, QPushButton, QLineEdit, QComboBox,
     QInputDialog, QAbstractItemView, QScrollArea, QFrame,
+    QHeaderView, QSizePolicy, QTableWidget, QTableWidgetItem,
 )
 
 from config import AppConfig
@@ -43,10 +44,54 @@ from app.ui.workers.hash_worker import HashWorker
 from app.ui.workers.dedup_worker import DedupWorker
 from app.services.file_ops import volume_available, volume_label
 from app.core.watcher import FileWatcher, MediaFileEventHandler
-from app.utils.constants import ExcludeReason, MediaType
+from app.utils.constants import (
+    DEDUP_RESULT_VERSION, ExcludeReason, MatchLevel, MatchType, MediaType,
+)
 from app.utils.file_helpers import format_size
 
 logger = logging.getLogger(__name__)
+
+
+class _ResponsiveUnitHeader(QWidget):
+    """单元页右侧顶栏：宽屏单行并排，窄于阈值自动折成两行。"""
+
+    WRAP_THRESHOLD = 660
+
+    def __init__(self, title_widget: QWidget, controls_widget: QWidget,
+                 parent=None) -> None:
+        super().__init__(parent)
+        self._title_widget = title_widget
+        self._controls_widget = controls_widget
+        self._wrapped: Optional[bool] = None
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(10)
+        self._grid.setVerticalSpacing(8)
+        self._apply_layout(wrapped=False)
+
+    def _apply_layout(self, wrapped: bool) -> None:
+        if self._wrapped == wrapped:
+            return
+        self._wrapped = wrapped
+        self._grid.removeWidget(self._title_widget)
+        self._grid.removeWidget(self._controls_widget)
+        if wrapped:
+            self._grid.addWidget(self._title_widget, 0, 0, 1, 2)
+            self._grid.addWidget(self._controls_widget, 1, 0, 1, 2)
+            self._grid.setColumnStretch(0, 1)
+            self._grid.setColumnStretch(1, 0)
+        else:
+            self._grid.addWidget(self._title_widget, 0, 0)
+            self._grid.addWidget(self._controls_widget, 0, 1)
+            self._grid.setColumnStretch(0, 1)
+            self._grid.setColumnStretch(1, 0)
+
+    def is_wrapped(self) -> bool:
+        return bool(self._wrapped)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_layout(self.width() < self.WRAP_THRESHOLD)
 
 
 class _CleanupWorker(QThread):
@@ -167,9 +212,13 @@ class MainWindow(QMainWindow):
         # 窗口基本属性
         self.setWindowTitle(config.window_title)
         self.resize(config.window_width, config.window_height)
+        self._nav_cards: list[NavCard] = []
+        self._dedup_tab: str = "duplicate"  # "duplicate" | "related" | "face"
+        self._dedup_rows: list[dict] = []
+        self._shortcuts: list[QShortcut] = []
 
-        # 构建 UI 组件
-        self._setup_menu_bar()
+        # 构建 UI 组件（无传统顶部菜单栏，入口全部收敛到侧栏与全局快捷键）
+        self._setup_shortcuts()
         self._setup_central_area()
         self._setup_status_bar()
         self._setup_system_tray()
@@ -181,8 +230,10 @@ class MainWindow(QMainWindow):
         # 核心：信号连线
         self._connect_signals()
 
-        # 初始加载文件夹树 + 自动清理已删除的路径
+        # 初始加载文件夹树 + 收藏/查重角标 + 自动清理已删除的路径
         self._tree_view.refresh_model()
+        self._refresh_starred_badge()
+        self._refresh_dedup_badge()
         QTimer.singleShot(120, self._select_initial_unit)
         QTimer.singleShot(100, self._cleanup_missing_paths)
         self.filesystem_changed.connect(self._on_filesystem_changed)
@@ -191,97 +242,22 @@ class MainWindow(QMainWindow):
         logger.info("主窗口初始化完成")
 
     # ============================================================
-    # 菜单栏
+    # 全局快捷键（替代传统顶部菜单栏）
     # ============================================================
 
-    def _setup_menu_bar(self) -> None:
-        menubar = self.menuBar()
-
-        # 文件
-        file_menu = menubar.addMenu("文件(&F)")
-        add_root_action = QAction("添加媒体库(&A)...", self)
-        add_root_action.setShortcut(QKeySequence("Ctrl+O"))
-        add_root_action.setStatusTip("选择一个文件夹作为媒体库根目录")
-        add_root_action.triggered.connect(self._on_add_root)
-        file_menu.addAction(add_root_action)
-
-        rescan_action = QAction("重新扫描(&R)", self)
-        rescan_action.setShortcut(QKeySequence("F5"))
-        rescan_action.setStatusTip("重新扫描所有媒体库")
-        rescan_action.triggered.connect(self._on_refresh_all)
-        file_menu.addAction(rescan_action)
-        file_menu.addSeparator()
-
-        exit_action = QAction("退出(&X)", self)
-        exit_action.setShortcut(QKeySequence("Alt+F4"))
-        exit_action.triggered.connect(self._on_exit)
-        file_menu.addAction(exit_action)
-
-        # 工具（按用途分组，避免 13 项平铺）
-        tools_menu = menubar.addMenu("工具(&T)")
-
-        organize_menu = tools_menu.addMenu("查重与整理")
-        dedup_action = QAction("查重(&D)...", self)
-        dedup_action.setShortcut(QKeySequence("Ctrl+D"))
-        dedup_action.setStatusTip("对选中的资源单元执行查重比对")
-        dedup_action.triggered.connect(self._on_start_dedup)
-        organize_menu.addAction(dedup_action)
-
-        tag_action = QAction("管理标签(&T)...", self)
-        tag_action.setStatusTip("创建、编辑或删除文件标签")
-        tag_action.triggered.connect(self._on_manage_tags)
-        organize_menu.addAction(tag_action)
-
-        face_rescan_action = QAction("重扫视频人脸(&F)...", self)
-        face_rescan_action.setStatusTip(
-            "按定间隔多帧重新检测视频人脸（旧数据只取了中间一帧，线索不准）")
-        face_rescan_action.triggered.connect(self._on_rescan_faces)
-        organize_menu.addAction(face_rescan_action)
-
-        media_menu = tools_menu.addMenu("文件与媒体")
-        heic_action = QAction("HEIC 检查与转换(&H)...", self)
-        heic_action.setStatusTip("检查媒体库里全部 HEIC 文件并批量转换为 JPG")
-        heic_action.triggered.connect(self._on_heic_convert)
-        media_menu.addAction(heic_action)
-
-        excluded_action = QAction("管理已排除文件夹(&L)...", self)
-        excluded_action.setStatusTip("查看和管理已被排除的文件夹列表")
-        excluded_action.triggered.connect(self._on_manage_excluded)
-        media_menu.addAction(excluded_action)
-
-        repair_action = QAction("修复媒体库路径(&P)...", self)
-        repair_action.setStatusTip(
-            "移动盘换了盘符后，把库里失效的绝对路径改到新位置（改前自动备份数据库）")
-        repair_action.triggered.connect(self._on_repair_paths)
-        media_menu.addAction(repair_action)
-
-        maintenance_menu = tools_menu.addMenu("网络与维护")
-        smb_action = QAction("SMB 共享(&S)...", self)
-        smb_action.setStatusTip("设置局域网 SMB 文件共享，供手机访问媒体库")
-        smb_action.triggered.connect(self._on_open_smb)
-        maintenance_menu.addAction(smb_action)
-
-        reset_db_action = QAction("重置数据库(&Z)...", self)
-        reset_db_action.setStatusTip("删除所有扫描数据并重新初始化数据库")
-        reset_db_action.triggered.connect(self._on_reset_db)
-        maintenance_menu.addAction(reset_db_action)
-
-        tools_menu.addSeparator()
-        settings_action = QAction("设置(&E)...", self)
-        settings_action.setShortcut(QKeySequence("Ctrl+,"))
-        settings_action.triggered.connect(self._on_open_settings)
-        tools_menu.addAction(settings_action)
-
-        # 帮助
-        help_menu = menubar.addMenu("帮助(&H)")
-        messages_action = QAction("消息中心(&M)", self)
-        messages_action.setShortcut(QKeySequence("Ctrl+M"))
-        messages_action.triggered.connect(self._on_open_messages)
-        help_menu.addAction(messages_action)
-        help_menu.addSeparator()
-        about_action = QAction("关于(&A)", self)
-        about_action.triggered.connect(self._show_about)
-        help_menu.addAction(about_action)
+    def _setup_shortcuts(self) -> None:
+        self.menuBar().clear()
+        self.menuBar().hide()
+        for seq, handler in (
+            ("Ctrl+O", self._on_add_root),
+            ("F5", self._on_refresh_all),
+            ("Ctrl+D", self._on_start_dedup),
+            ("Ctrl+,", lambda: self._switch_page(4)),
+        ):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(handler)
+            self._shortcuts.append(sc)
 
     # ============================================================
     # 工具栏
@@ -313,27 +289,28 @@ class MainWindow(QMainWindow):
         """
         self._nav_rail = NavigationRail()
         self._nav_rail.add_item(
-            "媒体库", icon("library", theme.SUBTEXT_1),
-            "媒体库根目录、扫描与数据位置")
+            "媒体库", icon("library", theme.SUBTEXT_1, 20),
+            "媒体库根目录与扫描")
         self._nav_rail.add_item(
-            "单元", icon("units", theme.SUBTEXT_1),
+            "单元", icon("units", theme.SUBTEXT_1, 20),
             "资源单元与文件浏览")
         self._nav_rail.add_item(
-            "查重", icon("dedup", theme.SUBTEXT_1),
-            "查重、合并与清理")
+            "查重", icon("dedup", theme.SUBTEXT_1, 20),
+            "查重结果、对比与清理")
         self._nav_rail.add_item(
-            "工具", icon("tools", theme.SUBTEXT_1),
+            "工具", icon("tools", theme.SUBTEXT_1, 20),
             "HEIC、标签、路径与维护工具")
         self._nav_rail.add_item(
-            "设置", icon("settings", theme.SUBTEXT_1),
-            "应用设置与关于")
+            "设置", icon("settings", theme.SUBTEXT_1, 20),
+            "主题、存储、缩略图、网络与维护")
         self._nav_rail.page_changed.connect(self._switch_page)
 
-        # 消息是全局入口，不占一级页面；放在 rail 底部常驻。
-        self._msg_btn = self._nav_rail.add_footer_action(
-            "消息", icon("message", theme.SUBTEXT_1),
-            "打开消息中心 (Ctrl+M)")
-        self._msg_btn.clicked.connect(self._on_open_messages)
+        # 底部全局入口：一键切换浅色 / 深色 / 跟随系统。
+        self._theme_btn = self._nav_rail.add_footer_action(
+            "浅色", icon("sun", theme.SUBTEXT_1, 18),
+            "切换主题（浅色 / 深色 / 跟随系统）")
+        self._theme_btn.clicked.connect(self._on_toggle_theme)
+        self._sync_theme_button()
 
         self._page_contents: list[QWidget] = []
         self._pages = QStackedWidget()
@@ -424,10 +401,60 @@ class MainWindow(QMainWindow):
             if content.width() != target:
                 content.setFixedWidth(target)
 
+    def _sync_theme_button(self) -> None:
+        if not hasattr(self, "_theme_btn"):
+            return
+        mode = theme.get_theme_mode()
+        meta = {
+            "light": ("浅色", "sun", "当前：浅色（点击切换为深色）"),
+            "dark": ("深色", "moon", "当前：深色（点击切换为跟随系统）"),
+            "system": ("自动", "monitor", "当前：跟随系统（点击切换为浅色）"),
+        }
+        label, ico_name, tip = meta.get(mode, meta["light"])
+        self._theme_btn.setText(label)
+        self._theme_btn.setIcon(icon(ico_name, theme.SUBTEXT_1, 18))
+        self._theme_btn.setToolTip(tip)
+
+    def _refresh_theme_visuals(self) -> None:
+        nav_icons = ("library", "units", "dedup", "tools", "settings")
+        for idx, ico_name in enumerate(nav_icons):
+            self._nav_rail.set_item_icon(idx, icon(ico_name, theme.SUBTEXT_1, 20))
+        self._sync_theme_button()
+        for card in self._nav_cards:
+            card.refresh_theme()
+        if hasattr(self, "_status_bar"):
+            self._status_bar.refresh_theme()
+        if hasattr(self, "_subdir_bar"):
+            self._subdir_bar.refresh_theme()
+        if hasattr(self, "_tag_bar"):
+            self._tag_bar.refresh_theme()
+        if hasattr(self, "_tree_view"):
+            self._tree_view.viewport().update()
+        if hasattr(self, "_grid_view"):
+            self._grid_view.viewport().update()
+
+    @Slot(str)
+    def _apply_theme_mode(self, mode: str) -> None:
+        app = QApplication.instance()
+        theme.save_theme_mode(mode)
+        theme.apply_theme(app, mode)
+        theme.apply_window_titlebar_theme(self)
+        self._refresh_theme_visuals()
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.sync_theme_combo(theme.get_theme_mode())
+
+    @Slot()
+    def _on_toggle_theme(self) -> None:
+        order = ("light", "dark", "system")
+        cur = theme.get_theme_mode()
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "light"
+        self._apply_theme_mode(nxt)
+
     def _add_nav_card(self, layout, title: str, desc: str, handler,
                       icon_name: str = "folder") -> NavCard:
         card = NavCard(title, desc, icon_name)
         card.clicked.connect(handler)
+        self._nav_cards.append(card)
         layout.addWidget(card)
         return card
 
@@ -439,6 +466,7 @@ class MainWindow(QMainWindow):
         for index, (title, desc, handler, icon_name) in enumerate(cards):
             card = NavCard(title, desc, icon_name)
             card.clicked.connect(handler)
+            self._nav_cards.append(card)
             grid.addWidget(card, index // 2, index % 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
@@ -530,49 +558,78 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setObjectName("unitSplitter")
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
 
-        # ---- 左侧：文件夹树 ----
+        # ---- 左侧：收藏切换 + 文件夹树（无硬上限，最小 300px） ----
         left_panel = QWidget()
         left_panel.setObjectName("leftPanel")
-        left_panel.setMinimumWidth(340)
-        left_panel.setMaximumWidth(480)
+        left_panel.setMinimumWidth(300)
         left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(12, 10, 6, 10)
-        left_layout.setSpacing(6)
+        left_layout.setContentsMargins(10, 10, 6, 10)
+        left_layout.setSpacing(8)
+
+        seg_bar = QFrame()
+        seg_bar.setObjectName("segBar")
+        seg_layout = QHBoxLayout(seg_bar)
+        seg_layout.setContentsMargins(3, 3, 3, 3)
+        seg_layout.setSpacing(3)
+
+        self._tree_mode_all_btn = QPushButton("全部")
+        self._tree_mode_all_btn.setObjectName("segBtn")
+        self._tree_mode_all_btn.setCheckable(True)
+        self._tree_mode_all_btn.setChecked(True)
+        self._tree_mode_all_btn.clicked.connect(lambda: self._set_tree_starred_mode(False))
+        seg_layout.addWidget(self._tree_mode_all_btn, 1)
+
+        self._tree_mode_fav_btn = QPushButton("★ 收藏 (0)")
+        self._tree_mode_fav_btn.setObjectName("segBtn")
+        self._tree_mode_fav_btn.setCheckable(True)
+        self._tree_mode_fav_btn.clicked.connect(lambda: self._set_tree_starred_mode(True))
+        seg_layout.addWidget(self._tree_mode_fav_btn, 1)
+        left_layout.addWidget(seg_bar)
 
         self._tree_model = FolderTreeModel(self._config)
         self._tree_view = FolderTreeView(self._tree_model)
         left_layout.addWidget(self._tree_view)
 
+        self._left_panel = left_panel
         splitter.addWidget(left_panel)
 
-        # ---- 右侧：标题 + 工具栏 + 缩略图网格 ----
+        # ---- 右侧：响应式顶栏 + 缩略图网格 ----
         right_panel = QWidget()
         right_panel.setObjectName("rightPanel")
-        right_panel.setMinimumWidth(560)
+        right_panel.setMinimumWidth(420)
         right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(16, 10, 18, 10)
+        right_layout.setContentsMargins(16, 12, 16, 10)
         right_layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        header.setSpacing(10)
-        title_col = QVBoxLayout()
+        title_host = QWidget()
+        title_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title_col = QVBoxLayout(title_host)
+        title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(2)
         self._right_header = QLabel("资源单元")
         self._right_header.setObjectName("unitTitle")
+        self._right_header.setMinimumWidth(0)
         self._right_subheader = QLabel("从左侧选择一个资源单元")
         self._right_subheader.setObjectName("unitSubtitle")
+        self._right_subheader.setMinimumWidth(0)
         title_col.addWidget(self._right_header)
         title_col.addWidget(self._right_subheader)
-        header.addLayout(title_col, 1)
+
+        controls_host = QWidget()
+        controls_row = QHBoxLayout(controls_host)
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        controls_row.setSpacing(8)
 
         self._search_input = QLineEdit()
         self._search_input.setObjectName("unitSearch")
         self._search_input.setPlaceholderText("搜索文件名…")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setMaximumWidth(210)
+        self._search_input.setMinimumWidth(140)
+        self._search_input.setMaximumWidth(240)
         self._search_input.textChanged.connect(self._on_search)
-        header.addWidget(self._search_input)
+        controls_row.addWidget(self._search_input, 1)
 
         self._filter_combo = QComboBox()
         self._filter_combo.addItem("全部", None)
@@ -580,22 +637,24 @@ class MainWindow(QMainWindow):
         self._filter_combo.addItem("仅视频", MediaType.VIDEO.value)
         self._filter_combo.currentIndexChanged.connect(self._on_filter_changed)
         self._filter_combo.setMaximumWidth(92)
-        header.addWidget(self._filter_combo)
+        controls_row.addWidget(self._filter_combo)
 
         self._sort_name_btn = QPushButton("名称↑")
         self._sort_name_btn.setObjectName("chipBtn")
         self._sort_name_btn.setCheckable(True)
         self._sort_name_btn.setToolTip("按文件名排序")
         self._sort_name_btn.clicked.connect(lambda: self._on_sort("name"))
-        header.addWidget(self._sort_name_btn)
+        controls_row.addWidget(self._sort_name_btn)
 
         self._sort_size_btn = QPushButton("大小↑")
         self._sort_size_btn.setObjectName("chipBtn")
         self._sort_size_btn.setCheckable(True)
         self._sort_size_btn.setToolTip("按文件大小排序")
         self._sort_size_btn.clicked.connect(lambda: self._on_sort("size"))
-        header.addWidget(self._sort_size_btn)
-        right_layout.addLayout(header)
+        controls_row.addWidget(self._sort_size_btn)
+
+        self._unit_header = _ResponsiveUnitHeader(title_host, controls_host)
+        right_layout.addWidget(self._unit_header)
 
         # 面包屑导航栏（返回按钮）
         self._breadcrumb = QPushButton("← 返回文件夹列表")
@@ -603,6 +662,12 @@ class MainWindow(QMainWindow):
         self._breadcrumb.clicked.connect(self._on_breadcrumb_back)
         self._breadcrumb.hide()
         right_layout.addWidget(self._breadcrumb)
+
+        # 子目录筛选栏（单元归并了 ≥2 个子目录分组时自动显现）
+        from app.ui.widgets.subdir_filter import SubdirFilterBar
+        self._subdir_bar = SubdirFilterBar()
+        self._subdir_bar.subdir_filter_changed.connect(self._on_subdir_filter_changed)
+        right_layout.addWidget(self._subdir_bar)
 
         # 标签筛选栏（只在文件模式显示）
         from app.ui.widgets.tag_filter import TagFilterBar
@@ -644,19 +709,54 @@ class MainWindow(QMainWindow):
         self._right_footer.setObjectName("rightFooter")
         right_layout.addWidget(self._right_footer)
 
+        self._right_panel = right_panel
         splitter.addWidget(right_panel)
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, False)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        # setSizes 必须在 addWidget 之后调用；否则 Qt 会以「只有一个子控件」
-        # 的方式分配，右侧详情面板被压成 0 宽（树占满整页）。
         left_pct = self._config.splitter_ratio_left
-        left_width = max(360, min(480, int(self.width() * left_pct / 100) or 380))
-        splitter.setSizes([left_width, max(560, self.width() - left_width)])
+        total = max(720, self.width() - 72)
+        left_width = max(300, min(max(300, total - 420), int(total * left_pct / 100) or 420))
+        splitter.setSizes([left_width, max(420, total - left_width)])
 
         self._splitter = splitter
         return splitter
+
+    def _refresh_starred_badge(self) -> None:
+        if not hasattr(self, "_tree_mode_fav_btn") or not hasattr(self, "_tree_model"):
+            return
+        count = self._tree_model.starred_count()
+        self._tree_mode_fav_btn.setText(f"★ 收藏 ({count})")
+
+    def _set_tree_starred_mode(self, enabled: bool) -> None:
+        target = bool(enabled)
+        self._tree_mode_all_btn.setChecked(not target)
+        self._tree_mode_fav_btn.setChecked(target)
+        self._tree_view.set_starred_only(target)
+        self._breadcrumb.hide()
+        self._subdir_bar.clear()
+        self._tag_bar.clear_selection()
+        self._tag_bar.hide()
+        self._accordion.collapse_current()
+        self._current_unit_id = None
+        if target:
+            ids = self._tree_model.starred_unit_ids()
+            if ids:
+                self._show_folder_cards(ids)
+                self._right_header.setText(f"已收藏 ({len(ids)} 个片段)")
+            else:
+                self._grid_view.clear()
+                self._show_grid(False)
+                self._right_header.setText("已收藏")
+                self._set_unit_subtitle("在文件夹上右键选择「添加到收藏」即可集中显示在这里")
+                self._right_footer.setText("0 个项目 | 共 0 B")
+        else:
+            first_id = self._tree_view.find_first_visible_unit()
+            if first_id is not None:
+                self._tree_view.select_unit(first_id)
+            else:
+                self._show_grid(False)
 
     def _show_grid(self, visible: bool) -> None:
         """切换右侧「空状态 / 缩略图网格」。"""
@@ -667,100 +767,381 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_right_subheader"):
             self._right_subheader.setText(text)
 
-    # ---- 查重页 ---------------------------------------------------
+    # ---- 真「查重」页（内嵌待处理列表 + 对比处置） ------------------
 
     def _build_dedup_page(self):
         page, layout = self._page_shell(
             "查重",
-            "先建立哈希索引，再按 MD5 / 视频帧 / 感知哈希比对。"
-            "查重结果会在完成后以列表打开，可逐对查看并处置。")
-        self._add_nav_card_grid(layout, [
-            ("开始查重", "对当前选中的单元或全库执行查重（Ctrl+D）", self._on_start_dedup, "scan"),
-            ("重扫视频人脸", "按定间隔多帧重新检测人脸，提升同演员线索准确度", self._on_rescan_faces, "face"),
-        ])
-        self._dedup_stat_labels = self._add_stat_strip(layout, [
-            ("duplicate", "疑似重复"),
-            ("related", "疑似相关"),
-            ("face_only", "同演员线索"),
-            ("stale", "旧规则待重算"),
-        ])
+            "自动索引并按 MD5 / 视频帧 / 感知哈希比对；所有待处理结果与线索直接在此查看并处置。")
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        start_btn = QPushButton("开始查重")
+        start_btn.setObjectName("primaryBtn")
+        start_btn.setToolTip("执行查重（Ctrl+D）")
+        start_btn.clicked.connect(self._on_start_dedup)
+        action_row.addWidget(start_btn)
+
+        face_btn = QPushButton("重扫视频人脸")
+        face_btn.clicked.connect(self._on_rescan_faces)
+        action_row.addWidget(face_btn)
+
+        refresh_btn = QPushButton("刷新列表")
+        refresh_btn.clicked.connect(self._refresh_dedup_stats)
+        action_row.addWidget(refresh_btn)
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        # 旧规则提示条
+        self._dedup_stale_banner = QFrame()
+        self._dedup_stale_banner.setObjectName("staleBanner")
+        stale_row = QHBoxLayout(self._dedup_stale_banner)
+        stale_row.setContentsMargins(12, 8, 12, 8)
+        stale_row.setSpacing(10)
+        self._dedup_stale_label = QLabel("")
+        self._dedup_stale_label.setObjectName("staleBannerText")
+        stale_row.addWidget(self._dedup_stale_label, 1)
+        recompute_btn = QPushButton("立即重算")
+        recompute_btn.clicked.connect(self._on_start_dedup)
+        stale_row.addWidget(recompute_btn)
+        self._dedup_stale_banner.hide()
+        layout.addWidget(self._dedup_stale_banner)
+
+        # 三个分栏标签
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(8)
+        self._dedup_tab_btns: dict[str, QPushButton] = {}
+        for key, label in (
+            ("duplicate", "疑似重复 (0)"),
+            ("related", "疑似相关 (0)"),
+            ("face", "同演员线索 (0)"),
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("dedupTabBtn")
+            btn.setCheckable(True)
+            btn.setChecked(key == self._dedup_tab)
+            btn.clicked.connect(lambda _=False, k=key: self._set_dedup_tab(k))
+            self._dedup_tab_btns[key] = btn
+            tab_row.addWidget(btn)
+        tab_row.addStretch(1)
+        layout.addLayout(tab_row)
+
+        # 内嵌结果表
+        self._dedup_table = QTableWidget(0, 5)
+        self._dedup_table.setHorizontalHeaderLabels(
+            ["单元 A", "单元 B", "重叠 / 线索", "匹配数", "状态"]
+        )
+        self._dedup_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self._dedup_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self._dedup_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self._dedup_table.setAlternatingRowColors(True)
+        self._dedup_table.verticalHeader().setVisible(False)
+        self._dedup_table.setMinimumHeight(340)
+        header = self._dedup_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._dedup_table.cellDoubleClicked.connect(lambda *_: self._open_selected_dedup_row())
+        layout.addWidget(self._dedup_table, 1)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+        compare_btn = QPushButton("对比处置")
+        compare_btn.setObjectName("primaryBtn")
+        compare_btn.clicked.connect(self._open_selected_dedup_row)
+        bottom_row.addWidget(compare_btn)
+
+        wl_btn = QPushButton("加入白名单")
+        wl_btn.clicked.connect(lambda: self._resolve_selected_dedup_row("whitelist"))
+        bottom_row.addWidget(wl_btn)
+
+        ignore_btn = QPushButton("忽略")
+        ignore_btn.clicked.connect(lambda: self._resolve_selected_dedup_row("ignore"))
+        bottom_row.addWidget(ignore_btn)
+        bottom_row.addStretch(1)
+        self._dedup_empty_hint = QLabel("")
+        self._dedup_empty_hint.setObjectName("pageHint")
+        bottom_row.addWidget(self._dedup_empty_hint)
+        layout.addLayout(bottom_row)
+
+        self._dedup_stat_labels: dict[str, QLabel] = {}
         self._refresh_dedup_stats()
-        layout.addStretch(1)
         return page
 
-    def _add_stat_strip(self, layout, items) -> dict:
-        """一行指标卡（查重页用：结果为空时也不至于整页空荡）。"""
-        strip = QFrame()
-        strip.setObjectName("statStrip")
-        row = QHBoxLayout(strip)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(12)
-        labels = {}
-        for key, text in items:
-            card = QFrame()
-            card.setObjectName("statCard")
-            col = QVBoxLayout(card)
-            col.setContentsMargins(16, 12, 16, 12)
-            col.setSpacing(2)
-            value = QLabel("—")
-            value.setObjectName("statValue")
-            caption = QLabel(text)
-            caption.setObjectName("statLabel")
-            col.addWidget(value)
-            col.addWidget(caption)
-            row.addWidget(card, 1)
-            labels[key] = value
-        layout.addWidget(strip)
-        return labels
+    @staticmethod
+    def _is_dedup_row_stale(dr, files_a: int, files_b: int) -> bool:
+        if int(getattr(dr, "computed_version", 0) or 0) < DEDUP_RESULT_VERSION:
+            return True
+        min_files = max(0, min(files_a, files_b))
+        return int(dr.match_count or 0) > min_files
 
-    def _refresh_dedup_stats(self) -> None:
-        labels = getattr(self, "_dedup_stat_labels", None)
-        if not labels:
-            return
+    def _set_dedup_tab(self, tab_key: str) -> None:
+        self._dedup_tab = tab_key
+        for k, btn in self._dedup_tab_btns.items():
+            btn.setChecked(k == tab_key)
+        self._reload_dedup_table()
+
+    def _refresh_dedup_badge(self) -> None:
         try:
             with DatabaseManager.session() as session:
                 counts = q.count_dedup_results_by_level(session)
-            for key, label in labels.items():
-                label.setText(str(counts.get(key, 0)))
-        except Exception as e:  # noqa: BLE001 — 指标卡失败不应影响页面
-            logger.warning(f"加载查重统计失败: {e}")
+            pending = int(counts.get("duplicate", 0)) + int(counts.get("related", 0))
+            self._nav_rail.set_badge(2, pending)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"刷新查重角标跳过: {e}")
 
-    # ---- 工具页 ---------------------------------------------------
+    def _refresh_dedup_stats(self) -> None:
+        try:
+            with DatabaseManager.session() as session:
+                counts = q.count_dedup_results_by_level(session)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"加载查重统计失败: {e}")
+            return
+
+        if hasattr(self, "_dedup_tab_btns"):
+            self._dedup_tab_btns["duplicate"].setText(f"疑似重复 ({counts.get('duplicate', 0)})")
+            self._dedup_tab_btns["related"].setText(f"疑似相关 ({counts.get('related', 0)})")
+            self._dedup_tab_btns["face"].setText(f"同演员线索 ({counts.get('face_only', 0)})")
+
+        stale_n = int(counts.get("stale", 0))
+        if hasattr(self, "_dedup_stale_banner"):
+            if stale_n > 0:
+                self._dedup_stale_label.setText(
+                    f"有 {stale_n} 条未处置结果由旧规则计算，为避免误导已隐藏旧数字。"
+                )
+                self._dedup_stale_banner.show()
+            else:
+                self._dedup_stale_banner.hide()
+
+        pending = int(counts.get("duplicate", 0)) + int(counts.get("related", 0))
+        self._nav_rail.set_badge(2, pending)
+        self._reload_dedup_table()
+
+    def _reload_dedup_table(self) -> None:
+        if not hasattr(self, "_dedup_table"):
+            return
+        if self._dedup_tab == "duplicate":
+            level, evidence = "duplicate", None
+        elif self._dedup_tab == "face":
+            level, evidence = "related", "face"
+        else:
+            level, evidence = "related", "file"
+
+        rows_data: list[dict] = []
+        try:
+            with DatabaseManager.session() as session:
+                results, total = q.get_dedup_results_page(
+                    session, unresolved_only=True, page=1, per_page=200,
+                    level=level, evidence=evidence,
+                )
+                uids = set()
+                for dr in results:
+                    uids.add(dr.unit_a_id)
+                    uids.add(dr.unit_b_id)
+                units_map = {
+                    u.id: u for u in q.get_units_by_ids(session, list(uids))
+                } if uids else {}
+                for dr in results:
+                    ua = units_map.get(dr.unit_a_id)
+                    ub = units_map.get(dr.unit_b_id)
+                    files_a = int(dr.total_files_a or (ua.file_count if ua else 0) or 0)
+                    files_b = int(dr.total_files_b or (ub.file_count if ub else 0) or 0)
+                    stale = self._is_dedup_row_stale(dr, files_a, files_b)
+                    min_files = max(1, min(files_a, files_b))
+                    mc = int(dr.match_count or 0)
+                    rows_data.append({
+                        "id": dr.id,
+                        "unit_a_id": dr.unit_a_id,
+                        "unit_b_id": dr.unit_b_id,
+                        "unit_a_name": ua.name if ua else f"单元 {dr.unit_a_id}",
+                        "unit_b_name": ub.name if ub else f"单元 {dr.unit_b_id}",
+                        "match_count": mc,
+                        "files_a": files_a,
+                        "files_b": files_b,
+                        "overlap": mc / min_files,
+                        "stale": stale,
+                        "evidence_kind": dr.evidence_kind or "file",
+                        "match_level": dr.match_level or level,
+                    })
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"加载查重结果列表失败: {e}")
+            total = 0
+
+        self._dedup_rows = rows_data
+        self._dedup_table.setRowCount(len(rows_data))
+        for r, item in enumerate(rows_data):
+            a_it = QTableWidgetItem(item["unit_a_name"])
+            b_it = QTableWidgetItem(item["unit_b_name"])
+            a_it.setToolTip(item["unit_a_name"])
+            b_it.setToolTip(item["unit_b_name"])
+            if item["stale"]:
+                score_it = QTableWidgetItem("旧规则待重算")
+                cnt_it = QTableWidgetItem("—")
+                status_it = QTableWidgetItem("待重算")
+            elif item["evidence_kind"] == "face":
+                score_it = QTableWidgetItem("人脸线索")
+                cnt_it = QTableWidgetItem("—")
+                status_it = QTableWidgetItem("待查看")
+            else:
+                min_f = max(1, min(item["files_a"], item["files_b"]))
+                score_it = QTableWidgetItem(
+                    f"{item['match_count']}/{min_f} ({item['overlap'] * 100:.0f}%)"
+                )
+                cnt_it = QTableWidgetItem(str(item["match_count"]))
+                status_it = QTableWidgetItem("待处置")
+            for col, cell in enumerate((a_it, b_it, score_it, cnt_it, status_it)):
+                if col >= 2:
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._dedup_table.setItem(r, col, cell)
+
+        if hasattr(self, "_dedup_empty_hint"):
+            if not rows_data:
+                self._dedup_empty_hint.setText("当前分栏暂无待处理记录")
+            elif total > len(rows_data):
+                self._dedup_empty_hint.setText(f"当前显示前 {len(rows_data)} / {total} 条")
+            else:
+                self._dedup_empty_hint.setText(f"共 {len(rows_data)} 条待处理")
+
+    def _current_dedup_row_data(self) -> Optional[dict]:
+        rows = self._dedup_table.selectionModel().selectedRows(0)
+        if not rows:
+            return None
+        idx = rows[0].row()
+        if 0 <= idx < len(self._dedup_rows):
+            return self._dedup_rows[idx]
+        return None
+
+    def _build_comparison_from_db(self, result_id: int):
+        """从数据库查重记录重建 UnitComparisonResult 以复用 DedupCompareDialog。"""
+        from app.core.dedup_engine import FileMatch, UnitComparisonResult
+        from app.db.models import MediaFile
+
+        with DatabaseManager.session() as session:
+            dr = q.get_dedup_by_id(session, result_id)
+            if not dr:
+                return None
+            ua = q.get_unit_by_id(session, dr.unit_a_id)
+            ub = q.get_unit_by_id(session, dr.unit_b_id)
+            matches = q.get_file_matches_for_result(session, result_id)
+            fids = {fm.file_a_id for fm in matches} | {fm.file_b_id for fm in matches}
+            path_map: dict[int, str] = {}
+            if fids:
+                for fid, fname in session.query(MediaFile.id, MediaFile.filename).filter(
+                    MediaFile.id.in_(list(fids))
+                ).all():
+                    path_map[fid] = fname
+
+            file_matches = []
+            face_hints = []
+            match_counts: dict[str, int] = {}
+            for fm in matches:
+                obj = FileMatch(
+                    file_a_id=fm.file_a_id,
+                    file_b_id=fm.file_b_id,
+                    file_a_path=path_map.get(fm.file_a_id, f"#{fm.file_a_id}"),
+                    file_b_path=path_map.get(fm.file_b_id, f"#{fm.file_b_id}"),
+                    match_type=fm.match_type,
+                    score=float(fm.similarity_score or 0.0),
+                    frame_support=int(fm.frame_support or 1),
+                )
+                if fm.match_type == MatchType.FACE.value:
+                    face_hints.append(obj)
+                else:
+                    file_matches.append(obj)
+                    match_counts[fm.match_type] = match_counts.get(fm.match_type, 0) + 1
+
+            files_a = int(dr.total_files_a or (ua.file_count if ua else 0) or 0)
+            files_b = int(dr.total_files_b or (ub.file_count if ub else 0) or 0)
+            min_f = max(1, min(files_a, files_b))
+            return UnitComparisonResult(
+                unit_a_id=dr.unit_a_id,
+                unit_b_id=dr.unit_b_id,
+                unit_a_name=ua.name if ua else f"单元 {dr.unit_a_id}",
+                unit_b_name=ub.name if ub else f"单元 {dr.unit_b_id}",
+                jaccard_similarity=float(dr.similarity_score or 0.0),
+                overlap_ratio=len(file_matches) / min_f,
+                file_matches=tuple(file_matches),
+                face_hints=tuple(face_hints),
+                level=dr.match_level or MatchLevel.DUPLICATE.value,
+                has_file_evidence=(dr.evidence_kind != "face"),
+                match_counts=match_counts,
+                total_files_a=files_a,
+                total_files_b=files_b,
+            )
+
+    @Slot()
+    def _open_selected_dedup_row(self) -> None:
+        item = self._current_dedup_row_data()
+        if not item:
+            return
+        if item["stale"]:
+            QMessageBox.information(
+                self, "旧规则结果",
+                "该记录由旧版查重规则生成，请先点击「立即重算」或「开始查重」更新结论。",
+            )
+            return
+        comp = self._build_comparison_from_db(item["id"])
+        if comp is None:
+            self._refresh_dedup_stats()
+            return
+        from app.ui.dialogs.dedup_compare import DedupCompareDialog
+        dlg = DedupCompareDialog(comp, self._config, self)
+        dlg.keep_a_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "keep_a"))
+        dlg.keep_b_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "keep_b"))
+        dlg.whitelist_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "whitelist"))
+        dlg.ignore_requested.connect(lambda a, b: self._on_dedup_dialog_action(dlg, a, b, "ignore"))
+        dlg.exec()
+
+    def _on_dedup_dialog_action(self, dialog, unit_a: int, unit_b: int, resolution: str) -> None:
+        self._resolve_dedup_pair(unit_a, unit_b, resolution)
+        dialog.accept()
+
+    @Slot(str)
+    def _resolve_selected_dedup_row(self, resolution: str) -> None:
+        item = self._current_dedup_row_data()
+        if not item:
+            return
+        self._resolve_dedup_pair(item["unit_a_id"], item["unit_b_id"], resolution)
+
+    # ---- 工具页（收口：只留 6 个低频维护工具） --------------------
 
     def _build_tools_page(self):
         page, layout = self._page_shell(
             "工具",
-            "媒体处理与维护类工具。设置项统一收在「设置」页，避免同一功能多个入口。")
+            "低频媒体处理与维护工具；查重与人脸重扫已归口「查重」页。")
         self._add_nav_card_grid(layout, [
             ("HEIC 检查与转换", "扫描媒体库中的 HEIC 并批量转换为 JPG", self._on_heic_convert, "image"),
             ("管理标签", "创建、编辑、删除标签并分配给文件", self._on_manage_tags, "tag"),
             ("已排除文件夹", "查看并恢复被用户或扫描排除的单元", self._on_manage_excluded, "folder"),
             ("修复媒体库路径", "换盘符后把失效绝对路径改到新位置（先备份数据库）", self._on_repair_paths, "path"),
             ("SMB 共享", "设置局域网 SMB 共享，供手机/平板访问", self._on_open_smb, "network"),
-            ("重扫视频人脸", "按定间隔多帧重新检测视频人脸", self._on_rescan_faces, "face"),
             ("重置数据库", "删除所有扫描数据并重新初始化（危险操作）", self._on_reset_db, "database"),
-            ("消息中心", "查看扫描、查重、HEIC 等任务产生的消息", self._on_open_messages, "message"),
         ])
         layout.addStretch(1)
         return page
 
-    # ---- 设置页 ---------------------------------------------------
+    # ---- 真「设置」页（直接内嵌表单） ------------------------------
 
     def _build_settings_page(self):
+        from app.ui.dialogs.settings import SettingsDialog
+
         page, layout = self._page_shell(
             "设置",
-            "媒体库、存储、网络、播放与维护分区；同一功能只保留一个入口。")
-        self._add_nav_card_grid(layout, [
-            ("打开完整设置", "媒体库、存储、缩略图、网络、文件监控、播放、转换", self._on_open_settings, "settings"),
-            ("存储与数据位置", "数据根目录、数据库与缩略图缓存位置、迁移", lambda: self._open_settings_tab(1), "database"),
-            ("缩略图与缓存", "缩略图尺寸、质量、缓存清理", lambda: self._open_settings_tab(2), "image"),
-            ("网络与安全", "监听地址、端口与 PIN 访问", lambda: self._open_settings_tab(3), "network"),
-            ("文件监控", "媒体库变化时自动刷新", lambda: self._open_settings_tab(4), "refresh"),
-            ("播放与预览", "预览窗口与手势相关设置", lambda: self._open_settings_tab(5), "play"),
-            ("转换与维护", "HEIC 转换质量、源文件处理与冲突策略", lambda: self._open_settings_tab(6), "tools"),
-            ("关于", "版本与项目说明", self._show_about, "message"),
-        ])
-        layout.addStretch(1)
+            "界面主题、存储位置、缩略图、网络、监控、播放与转换设置。")
+        self._settings_panel = SettingsDialog(self._config, self, embedded=True)
+        self._settings_panel.settings_saved.connect(self._on_settings_saved)
+        self._settings_panel.data_root_migrated.connect(self._on_settings_saved)
+        self._settings_panel.about_requested.connect(self._show_about)
+        self._settings_panel.theme_changed.connect(self._apply_theme_mode)
+        layout.addWidget(self._settings_panel, 1)
         return page
 
     def _switch_page(self, index: int) -> None:
@@ -775,14 +1156,13 @@ class MainWindow(QMainWindow):
             self._reload_library_roots()
         elif index == 2:
             self._refresh_dedup_stats()
+        elif index == 4 and hasattr(self, "_settings_panel"):
+            self._settings_panel.reload_config(self._config)
 
     def _open_settings_tab(self, index: int) -> None:
-        from app.ui.dialogs.settings import SettingsDialog
-        dialog = SettingsDialog(self._config, self)
-        dialog.settings_saved.connect(self._on_settings_saved)
-        dialog.data_root_migrated.connect(self._on_settings_saved)
-        dialog.set_current_tab(index)
-        dialog.exec()
+        self._switch_page(4)
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.set_current_tab(index)
 
     # ============================================================
     # 状态栏
@@ -800,9 +1180,7 @@ class MainWindow(QMainWindow):
         """由入口在 API 服务器真实启动/失败后调用，状态栏不再硬编码。"""
         self._status_bar.set_api_status(bool(running))
         if port:
-            from app.ui.widgets.status_bar import _get_local_ip
-            self._status_bar._ip_label.setText(
-                f"📋 {_get_local_ip()}:{port}")
+            self._status_bar.set_ip_port(port)
 
     # ============================================================
     # 系统托盘
@@ -871,6 +1249,8 @@ class MainWindow(QMainWindow):
         self._tree_view.delete_requested.connect(self._on_delete_unit)
         self._tree_view.heic_convert_requested.connect(self._on_unit_heic_convert)
         self._tree_view.remove_root_requested.connect(self._on_remove_root)
+        self._tree_view.folder_rule_requested.connect(self._on_set_folder_rule)
+        self._tree_view.folder_rule_clear_requested.connect(self._on_clear_folder_rule)
 
         # ---- F2 重命名 / Ctrl+C 复制路径 ----
         self._tree_view.rename_requested.connect(self._on_rename_unit)
@@ -917,8 +1297,9 @@ class MainWindow(QMainWindow):
         self._status_bar.hide_progress()
         self._status_bar.record_scan_time()
 
-        # 刷新文件夹树
+        # 刷新文件夹树与角标
         self._tree_view.refresh_model()
+        self._refresh_starred_badge()
 
         # 如果还有积压的扫描队列，继续下一个
         self._start_next_scan()
@@ -1020,6 +1401,7 @@ class MainWindow(QMainWindow):
         self._grid_view.load_unit(unit_id)
         self._show_grid(True)
         self._breadcrumb.show()
+        self._update_subdir_bar(unit_id)
         self._tag_bar.reload_tags()
 
         # 展开树文件子节点
@@ -1091,16 +1473,21 @@ class MainWindow(QMainWindow):
         self._tree_view.setAnimated(False)
         tree_model.collapse_unit(unit_id)
         tree_model.expand_unit(unit_id, file_dicts)
-        # 找到单元节点并展开
-        for root_row, root in enumerate(tree_model.get_roots()):
-            root_idx = tree_model.index(root_row, 0)
-            for child_row, child in enumerate(root.children):
-                if child.node_id == unit_id and child.node_type == "unit" and child.node_subtype != "file":
-                    unit_idx = tree_model.index(child_row, 0, root_idx)
-                    self._tree_view.expand(unit_idx)
-                    # 展开后将单元节点滚动到视口顶部，防止被大量文件子节点顶出视口
-                    self._tree_view.scrollTo(unit_idx, QAbstractItemView.ScrollHint.PositionAtTop)
-                    break
+        unit_node = tree_model.get_node_by_unit_id(unit_id)
+        if unit_node is not None:
+            anc = unit_node.parent
+            anc_chain = []
+            while anc is not None:
+                anc_chain.append(anc)
+                anc = anc.parent
+            for a in reversed(anc_chain):
+                a_idx = tree_model.get_index_by_node(a)
+                if a_idx.isValid():
+                    self._tree_view.expand(a_idx)
+            unit_idx = tree_model.get_index_by_node(unit_node)
+            if unit_idx.isValid():
+                self._tree_view.expand(unit_idx)
+                self._tree_view.scrollTo(unit_idx, QAbstractItemView.ScrollHint.PositionAtTop)
         self._tree_view.setAnimated(True)
         return file_dicts
 
@@ -1121,6 +1508,7 @@ class MainWindow(QMainWindow):
             return
         self._grid_view.load_unit(uid, restore_scroll=True)
         self._show_grid(True)
+        self._update_subdir_bar(uid)
         self._load_tree_files(uid)
 
     # ============================================================
@@ -1132,6 +1520,7 @@ class MainWindow(QMainWindow):
         if not self._breadcrumb.isVisible():
             return
         self._breadcrumb.hide()
+        self._subdir_bar.clear()
 
         # 收起当前展开的单元
         unit_id = self._current_unit_id
@@ -1263,6 +1652,7 @@ class MainWindow(QMainWindow):
                 name = unit.name if unit else str(unit_id)
                 q.set_unit_starred(session, unit_id, True)
             self._tree_view.refresh_model()
+            self._refresh_starred_badge()
             self._status_bar.set_status(f"已收藏: {name}")
         except Exception as e:
             QMessageBox.critical(self, "收藏失败", str(e))
@@ -1276,6 +1666,17 @@ class MainWindow(QMainWindow):
                 name = unit.name if unit else str(unit_id)
                 q.set_unit_starred(session, unit_id, False)
             self._tree_view.refresh_model()
+            self._refresh_starred_badge()
+            if self._tree_model.is_starred_only():
+                ids = self._tree_model.starred_unit_ids()
+                if ids:
+                    self._show_folder_cards(ids)
+                    self._right_header.setText(f"已收藏 ({len(ids)} 个片段)")
+                else:
+                    self._grid_view.clear()
+                    self._show_grid(False)
+                    self._right_header.setText("已收藏")
+                    self._set_unit_subtitle("在文件夹上右键选择「添加到收藏」即可集中显示在这里")
             self._status_bar.set_status(f"已取消收藏: {name}")
         except Exception as e:
             QMessageBox.critical(self, "取消收藏失败", str(e))
@@ -1510,29 +1911,12 @@ class MainWindow(QMainWindow):
         self._status_bar.hide_progress()
         self._refresh_dedup_stats()
 
-        if dup_count > 0:
-            # 打开本轮全部重复结果的列表（与 Web 端「查重结果 → 详情处置」一致）
-            from app.ui.dialogs.dedup_results import DedupResultsDialog
-            dialog = DedupResultsDialog(
-                session.duplicates_found, self._config, self
+        if dup_count > 0 or related_count or face_only_count:
+            # 直接切到「查重」真页面展示结果，不再弹窗套消息中心
+            self._set_dedup_tab(
+                "duplicate" if dup_count > 0 else ("related" if related_count else "face")
             )
-            dialog.action_requested.connect(self._resolve_dedup_pair)
-            dialog.exec()
-            if related_count:
-                QMessageBox.information(
-                    self, "另有疑似相关",
-                    f"另外发现 {related_count} 对疑似相关单元"
-                    f"（同演员 / 同场景 / 部分文件重叠）。\n\n"
-                    f"它们不是重复，不需要删除，已汇总到「消息中心」供你查看。"
-                )
-        elif related_count:
-            # 只提醒，不推处置：用户明确表示"可以不删，但要知道"
-            QMessageBox.information(
-                self, "查重完成",
-                f"未发现重复的资源单元。\n\n"
-                f"但有 {related_count} 对疑似相关（同演员 / 同场景 / 部分文件重叠），"
-                f"已汇总到「消息中心」——仅作了解，不建议删除。"
-            )
+            self._switch_page(2)
         else:
             QMessageBox.information(self, "查重完成", "未发现重复的资源单元。")
 
@@ -1554,6 +1938,7 @@ class MainWindow(QMainWindow):
                 self._status_bar.set_status("未找到对应的查重记录")
                 return
             self._status_bar.set_status(f"已处理: {resolution}")
+            self._refresh_dedup_stats()
         except Exception as e:
             logger.error(f"处理查重结果失败: {e}")
 
@@ -1719,14 +2104,10 @@ class MainWindow(QMainWindow):
         self._current_unit_id = None
         self._tag_bar.clear_selection()
         self._tag_bar.hide()
+        self._subdir_bar.clear()
 
     def _on_open_settings(self) -> None:
-        from app.ui.dialogs.settings import SettingsDialog
-        dlg = SettingsDialog(self._config, self)
-        dlg.settings_saved.connect(self._on_settings_saved)
-        # 迁移成功必须立刻落盘（用户往往只点迁移结果提示框的确定就重启程序）
-        dlg.data_root_migrated.connect(self._on_settings_saved)
-        dlg.exec()
+        self._switch_page(4)
 
     @Slot()
     def _on_open_smb(self) -> None:
@@ -1929,12 +2310,13 @@ class MainWindow(QMainWindow):
             _revoke_all_auth_tokens()
             logger.info("Web 访问密码已变更，全部 API 令牌已吊销")
         # 刷新状态栏 IP 显示（端口可能已变更）
-        from app.ui.widgets.status_bar import _get_local_ip
-        ip = _get_local_ip()
-        self._status_bar._ip_label.setText(f"📋 {ip}:{new_config.api_port}")
+        self._status_bar.set_ip_port(new_config.api_port)
         self._status_bar.set_api_status(self._config.api_enabled)
+        if hasattr(self, "_settings_panel"):
+            self._settings_panel.reload_config(new_config)
         if str(old_db) != str(new_config.db_path):
             self._tree_view.refresh_model()
+            self._refresh_starred_badge()
             self._current_unit_id = None
             self._accordion.reset()
             self._grid_view.load_unit(0)
@@ -1954,12 +2336,17 @@ class MainWindow(QMainWindow):
             )
             if new_thumb_sig != old_thumb_sig and self._current_unit_id is not None:
                 self._on_reload_current_unit()
+            if float(getattr(new_config, "transcode_cache_max_gb", 0) or 0) > 0:
+                try:
+                    from app.services import transcode_service as ts
+                    ts.prune_cache(new_config)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"保存设置后清理转码缓存跳过: {e}")
             self._status_bar.set_status("设置已保存")
 
     def _update_message_badge(self) -> None:
-        from app.services.message_center import MessageCenter
-        count = MessageCenter.get_unread_count()
-        self._msg_btn.setText(f"消息 {count}" if count > 0 else "消息")
+        """兼容存根：桌面端已移除消息入口，改由查重页角标提示。"""
+        self._refresh_dedup_badge()
 
     # ============================================================
     # 搜索与筛选
@@ -2017,6 +2404,7 @@ class MainWindow(QMainWindow):
                 self._right_footer.setText(
                     f"{total_files} 个项目 | 共 {format_size(total_size)}"
                 )
+                self._subdir_bar.clear()
                 self._tag_bar.clear_selection()
                 self._tag_bar.hide()
         except Exception as e:
@@ -2029,6 +2417,51 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def _on_filter_changed(self, index: int) -> None:
         self._apply_current_filter()
+
+    @Slot(object)
+    def _on_subdir_filter_changed(self, subdir) -> None:
+        """按单元内相对子目录筛选文件。"""
+        self._grid_model.set_subdir_filter(subdir)
+
+    def _update_subdir_bar(self, unit_id: int) -> None:
+        """刷新子目录筛选胶囊（仅当单元归并了 ≥2 个子目录分组时显示）。"""
+        from app.core.tree_builder import build_file_subdir_groups
+        try:
+            with DatabaseManager.session() as session:
+                unit = q.get_unit_by_id(session, unit_id)
+                unit_path = unit.path if unit else ""
+                file_paths = [f.path for f in q.get_files_by_unit(session, unit_id)] if unit else []
+            groups = build_file_subdir_groups(file_paths, unit_path) if unit_path else []
+            self._subdir_bar.set_subdirs(groups)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"刷新子目录筛选栏失败: {e}")
+            self._subdir_bar.clear()
+
+    @Slot(str, str)
+    def _on_set_folder_rule(self, folder_path: str, rule_type: str) -> None:
+        """设置人工目录识别规则并即时刷新（弹窗仅在槽函数层）。"""
+        from app.services import unit_service
+        result = unit_service.set_folder_rule(
+            folder_path, rule_type, config=self._config, rescan=True,
+        )
+        if not result.ok:
+            QMessageBox.warning(self, "设置目录规则失败", result.message)
+            return
+        self._tree_view.refresh_model()
+        self._status_bar.set_status(result.message)
+
+    @Slot(str)
+    def _on_clear_folder_rule(self, folder_path: str) -> None:
+        """清除人工目录识别规则并即时刷新。"""
+        from app.services import unit_service
+        result = unit_service.clear_folder_rule(
+            folder_path, config=self._config, rescan=True,
+        )
+        if not result.ok:
+            QMessageBox.warning(self, "恢复自动识别失败", result.message)
+            return
+        self._tree_view.refresh_model()
+        self._status_bar.set_status(result.message)
 
     @Slot(list)
     def _on_tag_filter_changed(self, tag_ids: list[int]) -> None:
@@ -2309,13 +2742,14 @@ class MainWindow(QMainWindow):
             if geo:
                 self.restoreGeometry(geo)
             sizes = store.value("window/splitter")
-            if sizes:
+            if sizes and len(sizes) >= 2:
                 sizes = [int(x) for x in sizes]
-                # 左侧树有 300–480 的宽度约束；旧版本存下的 635 之类尺寸会让
-                # QSplitter 给左侧分配 635、实际只画 480，中间留出 155px 黑缝。
-                total = sum(sizes) or max(900, self.width() - 96)
-                left = min(480, max(360, sizes[0]))
-                self._splitter.setSizes([left, max(560, total - left)])
+                # 无硬上限，仅保护两侧最小可用宽度（左 ≥ 300、右 ≥ 420）
+                total = sum(sizes) or max(720, self.width() - 72)
+                max_left = max(300, total - 420)
+                left = max(300, min(max_left, sizes[0]))
+                self._splitter.setSizes([left, max(420, total - left)])
+            self._tree_view.restore_column_state(store)
         except Exception as e:  # noqa: BLE001 — 布局恢复失败不应影响启动
             logger.warning(f"恢复窗口布局失败: {e}")
 
@@ -2324,6 +2758,7 @@ class MainWindow(QMainWindow):
             store = self._settings_store()
             store.setValue("window/geometry", self.saveGeometry())
             store.setValue("window/splitter", self._splitter.sizes())
+            self._tree_view.save_column_state(store)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"保存窗口布局失败: {e}")
 

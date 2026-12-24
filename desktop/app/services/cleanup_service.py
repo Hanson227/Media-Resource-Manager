@@ -43,14 +43,41 @@ class CleanupService:
     def _thumbnail_paths(file_id: int, cache_dir: Path) -> list:
         """缩略图本体及其 `.meta` sidecar —— 两者必须同生同灭。
 
-        sidecar 记录源路径/mtime/size，是判断"缓存属于哪个文件"的依据
-        （见 ThumbnailGenerator.is_cache_valid），只删图会留下永远没人回收的碎 meta。
+        同时覆盖 256 分桶新路径（`{shard}/{id}_thumb.*`）与旧平铺路径，
+        保证清理/失效对新旧缓存一视同仁。
         """
+        shard = f"{abs(int(file_id)) % 256:02x}"
+        dirs = (cache_dir / shard, cache_dir)
         return [
-            cache_dir / f"{file_id}_thumb.{fmt}{suffix}"
+            d / f"{file_id}_thumb.{fmt}{suffix}"
+            for d in dirs
             for fmt in ("jpg", "png")
             for suffix in ("", ".meta")
         ]
+
+    @staticmethod
+    def _is_shard_dir(entry: Path) -> bool:
+        """判断目录是否为 2 位十六进制缩略图分桶目录（00..ff）。"""
+        name = entry.name
+        return (
+            entry.is_dir()
+            and len(name) == 2
+            and all(ch in "0123456789abcdefABCDEF" for ch in name)
+        )
+
+    @staticmethod
+    def _iter_cache_files(cache_dir: Path):
+        """遍历缓存目录根下（旧平铺）及 256 分桶子目录下的所有缓存文件。"""
+        for entry in cache_dir.iterdir():
+            if entry.is_file():
+                yield entry
+            elif CleanupService._is_shard_dir(entry):
+                try:
+                    for sub in entry.iterdir():
+                        if sub.is_file():
+                            yield sub
+                except OSError:
+                    continue
 
     @staticmethod
     def _cache_entry_id(name: str) -> Optional[int]:
@@ -188,9 +215,7 @@ class CleanupService:
         try:
             # 按 file_id 归组：`12_thumb.jpg` 与 `12_thumb.jpg.meta` 是同一份缓存
             entries: dict[int, list] = {}
-            for f in cache_dir.iterdir():
-                if not f.is_file():
-                    continue
+            for f in CleanupService._iter_cache_files(cache_dir):
                 fid = CleanupService._cache_entry_id(f.name)
                 if fid is not None:
                     entries.setdefault(fid, []).append(f)
@@ -198,13 +223,17 @@ class CleanupService:
             if not entries:
                 return 0
 
+            # 分块查询避免超过 SQLite 绑定变量上限（大库 >999 个缩略图）
+            entry_ids = list(entries)
+            existing: set[int] = set()
+            chunk_size = 500
             with DatabaseManager.session() as session:
-                # 查出所有缓存ID中哪些确实有对应的文件记录
-                existing = {
-                    row[0] for row in session.execute(
-                        select(MediaFile.id).where(MediaFile.id.in_(list(entries)))
-                    ).all()
-                }
+                for start in range(0, len(entry_ids), chunk_size):
+                    chunk = entry_ids[start:start + chunk_size]
+                    for (fid,) in session.execute(
+                        select(MediaFile.id).where(MediaFile.id.in_(chunk))
+                    ).all():
+                        existing.add(fid)
             for fid in set(entries) - existing:
                 for path in entries[fid]:
                     path.unlink(missing_ok=True)
@@ -231,8 +260,8 @@ class CleanupService:
             return 0
 
         count = 0
-        for f in cache_dir.iterdir():
-            if not f.is_file() or CleanupService._cache_entry_id(f.name) is None:
+        for f in CleanupService._iter_cache_files(cache_dir):
+            if CleanupService._cache_entry_id(f.name) is None:
                 continue
             try:
                 f.unlink()

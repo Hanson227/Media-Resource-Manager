@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QSizePolicy
 
 from app.db.engine import DatabaseManager
 from app.db import queries as q
+from app.ui import theme
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,7 @@ class TagChip(QPushButton):
         super().__init__(parent)
         self._tag_id = tag_id
         self._tag_name = name
-        self._tag_color = color or "#a0a0b0"
+        self._tag_color = color or theme.OVERLAY_1
         self.setCheckable(True)
         self.setText(f" {name} ")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -36,14 +37,17 @@ class TagChip(QPushButton):
             return (
                 f"QPushButton {{ background: {c}; color: white; "
                 f"border: 1px solid {c}; border-radius: 10px; "
-                f"padding: 2px 8px; font-size: 12px; font-weight: bold; }}"
+                f"padding: 2px 8px; font-size: 12px; font-weight: 600; }}"
             )
         return (
-            "QPushButton { background: transparent; color: #ccc; "
-            f"border: 1px solid #555; border-radius: 10px; "
+            f"QPushButton {{ background: transparent; color: {theme.SUBTEXT_1}; "
+            f"border: 1px solid {theme.SURFACE_2}; border-radius: 10px; "
             f"padding: 2px 8px; font-size: 12px; }}"
             f"QPushButton:hover {{ border-color: {c}; color: {c}; }}"
         )
+
+    def refresh_theme(self) -> None:
+        self.setStyleSheet(self._build_style(self.isChecked()))
 
     def _on_toggled(self, checked: bool) -> None:
         self.setStyleSheet(self._build_style(checked))
@@ -102,3 +106,7 @@ class TagFilterBar(QWidget):
         """清除所有筛选。"""
         for chip in self._chips:
             chip.setChecked(False)
+
+    def refresh_theme(self) -> None:
+        for chip in self._chips:
+            chip.refresh_theme()

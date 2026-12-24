@@ -150,9 +150,23 @@ class DatabaseManager:
         return cls._engine
 
     @classmethod
+    def checkpoint(cls) -> bool:
+        """主动把 WAL 日志合并清空回主数据库文件（防外接盘拔盘丢数据）。"""
+        if cls._engine is None:
+            return False
+        try:
+            with cls._engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE);")
+            return True
+        except Exception as e:  # noqa: BLE001 — 检查点失败不阻断正常退出/业务流程
+            logger.warning(f"WAL 检查点失败: {e}")
+            return False
+
+    @classmethod
     def dispose(cls) -> None:
-        """关闭数据库引擎，释放所有连接。"""
+        """关闭数据库引擎，释放所有连接（关闭前先合并 WAL）。"""
         if cls._engine is not None:
+            cls.checkpoint()
             cls._engine.dispose()
             cls._engine = None
             cls._session_factory = None

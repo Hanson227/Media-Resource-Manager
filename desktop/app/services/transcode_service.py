@@ -38,7 +38,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from app.db.engine import DatabaseManager
 from app.db import queries as q
@@ -51,9 +51,14 @@ __all__ = [
     "STATUS_FAILED", "STATUS_CANCELED", "CACHE_DIRNAME",
     "ffmpeg_executable", "is_available", "cache_dir", "cache_entry",
     "load_source", "read_meta_status", "is_cache_hit", "get_cached_output",
-    "transcode", "clear_cache", "mark_canceled", "parse_duration_seconds",
+    "transcode", "clear_cache", "mark_canceled", "cancel_running_for_files",
+    "parse_duration_seconds",
     "compute_progress_percent", "parse_out_time_us",
     "TRANSCODE_HEIGHT_OPTIONS", "DEFAULT_MAX_HEIGHT", "normalize_max_height",
+    "TRANSCODE_CACHE_GB_OPTIONS", "DEFAULT_CACHE_MAX_GB", "MAX_CACHE_GB_LIMIT",
+    "ACCESS_TOUCH_INTERVAL_SEC", "STALE_TMP_AGE_SEC",
+    "normalize_cache_max_gb", "cache_stats", "touch_cache_access",
+    "prune_cache", "clear_all_cache",
     "height_tag", "MediaProbeInfo", "parse_probe_info",
     "can_remux_video", "can_remux_audio",
 ]
@@ -75,6 +80,38 @@ TRANSCODE_HEIGHT_OPTIONS = (0, 480, 720, 1080, 1440, 2160)
 
 DEFAULT_MAX_HEIGHT = 1080
 """默认转码高度（用户 2026-11-08 指定：默认 1080p）。"""
+
+TRANSCODE_CACHE_GB_OPTIONS = (0.0, 2.0, 5.0, 10.0, 20.0, 50.0)
+"""Web 端预设的转码缓存容量上限选项（GB；0=不限）。"""
+
+DEFAULT_CACHE_MAX_GB = 5.0
+"""默认转码缓存容量上限（GB）。"""
+
+MAX_CACHE_GB_LIMIT = 500.0
+"""允许设置的最大转码缓存上限（GB）。"""
+
+ACCESS_TOUCH_INTERVAL_SEC = 3600
+"""流式播放命中时更新 mtime 的最小节流间隔（秒）。"""
+
+STALE_TMP_AGE_SEC = 7200
+"""无活跃任务时判定 `.tmp.mp4` 为崩溃残留的超时时长（秒）。"""
+
+
+def normalize_cache_max_gb(value=None, config=None) -> float:
+    """将转码缓存上限（GB）收敛到 [0, MAX_CACHE_GB_LIMIT]，保留 2 位小数。"""
+    if value is None:
+        value = getattr(config, "transcode_cache_max_gb", DEFAULT_CACHE_MAX_GB)
+    try:
+        gb = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CACHE_MAX_GB
+    if gb != gb:  # NaN
+        return DEFAULT_CACHE_MAX_GB
+    if gb <= 0:
+        return 0.0
+    if gb > MAX_CACHE_GB_LIMIT:
+        return MAX_CACHE_GB_LIMIT
+    return round(gb, 2)
 
 
 def normalize_max_height(value=None, config=None) -> int:
@@ -116,6 +153,37 @@ _PIX_FMT_RE = re.compile(r"(?:^|[\s,])((?:yuv|yuvj|rgb|bgr|gbrp|gray|nv12|nv21|p
 
 # Windows 下不让 ffmpeg 弹黑框；非 Windows 上该常量不存在，取 0。
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# 活跃 ffmpeg 进程登记（file_id -> (Popen, done_event)），供删除文件/单元前主动终止
+# 并等待句柄释放，避免 Windows 下报 WinError 32 / OLE error 0x80270028。
+_active_procs_lock = threading.Lock()
+_active_procs: dict[int, tuple[subprocess.Popen, threading.Event]] = {}
+_force_cancel_ids: set[int] = set()
+
+
+def cancel_running_for_files(file_ids: Sequence[int], wait_sec: float = 3.0) -> int:
+    """终止正在读取指定文件集合的转码 ffmpeg 进程并等待退出，返回终止数量。"""
+    targets = {int(fid) for fid in (file_ids or ()) if fid}
+    if not targets:
+        return 0
+    to_stop: list[tuple[int, subprocess.Popen, threading.Event]] = []
+    with _active_procs_lock:
+        for fid in targets:
+            entry = _active_procs.get(fid)
+            if entry is not None:
+                _force_cancel_ids.add(fid)
+                to_stop.append((fid, entry[0], entry[1]))
+    if not to_stop:
+        return 0
+    for fid, proc, _done in to_stop:
+        logger.info(f"删除前终止正在运行的转码进程 file_id={fid}")
+        _terminate(proc)
+    deadline = time.monotonic() + max(0.2, float(wait_sec))
+    for _fid, _proc, done in to_stop:
+        remain = deadline - time.monotonic()
+        if remain > 0:
+            done.wait(timeout=remain)
+    return len(to_stop)
 
 
 class TranscodeError(Exception):
@@ -476,6 +544,340 @@ def clear_cache(file_id: int, config,
     return removed
 
 
+def _parse_file_id_from_cache_name(name: str) -> Optional[int]:
+    """从 `{file_id}_{size}_{mtime_ns}_{tag}.mp4`（或 .meta.json/.tmp.mp4）提取 file_id。"""
+    head = name.split("_", 1)[0]
+    if head.isdigit():
+        return int(head)
+    return None
+
+
+def _cache_key_from_name(name: str) -> str:
+    """提取缓存条目的 key（去掉 `.mp4` / `.meta.json` / `.tmp.mp4` 后缀）。"""
+    for suffix in (".meta.json", ".tmp.mp4", ".mp4"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _paired_meta_path(mp4_path: Path) -> Path:
+    return mp4_path.with_name(f"{_cache_key_from_name(mp4_path.name)}.meta.json")
+
+
+def _load_existing_file_ids() -> Optional[set[int]]:
+    """一次性查询库中所有 MediaFile.id；数据库未初始化或查询失败返回 None。"""
+    if not DatabaseManager.is_initialized():
+        return None
+    try:
+        from app.db.models import MediaFile
+        with DatabaseManager.session() as session:
+            rows = session.query(MediaFile.id).all()
+            return {int(r[0]) for r in rows}
+    except Exception as exc:  # noqa: BLE001 — 查库失败时跳过孤儿清理，绝不误删
+        logger.debug(f"加载媒体文件 ID 列表失败（跳过孤儿缓存清理）: {exc}")
+        return None
+
+
+def cache_stats(config) -> dict:
+    """统计转码缓存目录的有效 MP4 文件数、总字节数（含配对 .meta.json）与配置上限。"""
+    root = cache_dir(config)
+    max_gb = normalize_cache_max_gb(None, config)
+    max_bytes = int(max_gb * (1024 ** 3)) if max_gb > 0 else 0
+    if not root.is_dir():
+        return {
+            "cache_dir": str(root),
+            "file_count": 0,
+            "total_bytes": 0,
+            "max_gb": max_gb,
+            "max_bytes": max_bytes,
+        }
+    file_count = 0
+    total_bytes = 0
+    try:
+        for path in root.iterdir():
+            if not path.is_file():
+                continue
+            name = path.name
+            if name.endswith(".tmp.mp4"):
+                continue
+            if name.endswith(".mp4"):
+                file_count += 1
+                try:
+                    total_bytes += path.stat().st_size
+                except OSError:
+                    pass
+            elif name.endswith(".meta.json"):
+                try:
+                    total_bytes += path.stat().st_size
+                except OSError:
+                    pass
+    except OSError as exc:
+        logger.warning(f"统计转码缓存失败 {root}: {exc}")
+    return {
+        "cache_dir": str(root),
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "max_gb": max_gb,
+        "max_bytes": max_bytes,
+    }
+
+
+def touch_cache_access(output_path: Path, *,
+                       min_interval_sec: int = ACCESS_TOUCH_INTERVAL_SEC) -> bool:
+    """流式播放命中时节流更新缓存 MP4 的 mtime（作为 LRU 最近访问时间）。"""
+    try:
+        p = Path(output_path)
+        st = p.stat()
+        now = time.time()
+        if (now - st.st_mtime) < max(0, int(min_interval_sec)):
+            return False
+        os.utime(p, (now, now))
+        return True
+    except OSError:
+        return False
+
+
+def _unlink_pair(mp4_path: Path) -> tuple[bool, int]:
+    """成对删除 `.mp4` 与配对 `.meta.json`，返回 (是否删掉主文件, 释放字节数)。"""
+    freed = 0
+    try:
+        mp4_size = mp4_path.stat().st_size
+    except OSError:
+        return False, 0
+    try:
+        mp4_path.unlink()
+        freed += mp4_size
+    except OSError as exc:
+        logger.debug(f"跳过删除占用中的转码缓存 {mp4_path}: {exc}")
+        return False, 0
+    meta_path = _paired_meta_path(mp4_path)
+    if meta_path.is_file():
+        try:
+            meta_size = meta_path.stat().st_size
+            meta_path.unlink()
+            freed += meta_size
+        except OSError:
+            pass
+    return True, freed
+
+
+def prune_cache(
+    config,
+    *,
+    active_keys: Optional[set[str]] = None,
+    active_file_ids: Optional[set[int]] = None,
+    valid_file_ids: Optional[set[int]] = None,
+    max_bytes_override: Optional[int] = None,
+) -> dict:
+    """自动清理转码缓存：残片 → 孤儿 → LRU 超限淘汰。
+
+    参数:
+        active_keys / active_file_ids: 当前运行中或刚生成的保护集合，绝不淘汰。
+        valid_file_ids: 已知存在的 MediaFile ID 集合；None 时若库已初始化自动查询一次。
+        max_bytes_override: 覆盖容量上限（字节，测试用）；None 时读 config.transcode_cache_max_gb。
+    """
+    root = cache_dir(config)
+    if not root.is_dir():
+        return {
+            "removed_files": 0,
+            "freed_bytes": 0,
+            "remaining_bytes": 0,
+            "remaining_files": 0,
+        }
+
+    protected_keys = set(active_keys or ())
+    protected_fids = {int(x) for x in (active_file_ids or ())}
+    if valid_file_ids is None:
+        valid_file_ids = _load_existing_file_ids()
+
+    def _is_protected(path: Path) -> bool:
+        key = _cache_key_from_name(path.name)
+        if key in protected_keys:
+            return True
+        fid = _parse_file_id_from_cache_name(path.name)
+        return fid is not None and fid in protected_fids
+
+    now = time.time()
+    removed_files = 0
+    freed_bytes = 0
+
+    try:
+        entries = [p for p in root.iterdir() if p.is_file()]
+    except OSError as exc:
+        logger.warning(f"遍历转码缓存失败 {root}: {exc}")
+        return {
+            "removed_files": 0,
+            "freed_bytes": 0,
+            "remaining_bytes": 0,
+            "remaining_files": 0,
+        }
+
+    mp4_map: dict[str, Path] = {}
+    meta_files: list[Path] = []
+    tmp_files: list[Path] = []
+    for path in entries:
+        name = path.name
+        if name.endswith(".tmp.mp4"):
+            tmp_files.append(path)
+        elif name.endswith(".mp4"):
+            mp4_map[_cache_key_from_name(name)] = path
+        elif name.endswith(".meta.json"):
+            meta_files.append(path)
+
+    # 阶段 A：清理超时 .tmp.mp4 与无主非 running 的 .meta.json
+    for tmp_path in tmp_files:
+        if _is_protected(tmp_path):
+            continue
+        try:
+            st = tmp_path.stat()
+            if (now - st.st_mtime) >= STALE_TMP_AGE_SEC:
+                tmp_path.unlink()
+                removed_files += 1
+                freed_bytes += st.st_size
+        except OSError:
+            pass
+
+    for meta_path in meta_files:
+        key = _cache_key_from_name(meta_path.name)
+        if key in mp4_map or _is_protected(meta_path):
+            continue
+        meta = _read_meta(meta_path) or {}
+        if meta.get("status") == STATUS_RUNNING:
+            continue
+        fid = _parse_file_id_from_cache_name(meta_path.name)
+        is_orphan = (valid_file_ids is not None and fid is not None and fid not in valid_file_ids)
+        try:
+            st = meta_path.stat()
+            if is_orphan or (now - st.st_mtime) >= STALE_TMP_AGE_SEC:
+                meta_path.unlink()
+                freed_bytes += st.st_size
+        except OSError:
+            pass
+
+    # 阶段 B：清理孤儿缓存（file_id 已不在数据库）
+    remaining_items: list[tuple[float, int, Path]] = []
+    remaining_bytes = 0
+    for key, mp4_path in list(mp4_map.items()):
+        fid = _parse_file_id_from_cache_name(mp4_path.name)
+        if (
+            valid_file_ids is not None
+            and fid is not None
+            and fid not in valid_file_ids
+            and not _is_protected(mp4_path)
+        ):
+            ok, freed = _unlink_pair(mp4_path)
+            if ok:
+                removed_files += 1
+                freed_bytes += freed
+                continue
+        try:
+            st = mp4_path.stat()
+        except OSError:
+            continue
+        meta_path = _paired_meta_path(mp4_path)
+        meta_size = 0
+        if meta_path.is_file():
+            try:
+                meta_size = meta_path.stat().st_size
+            except OSError:
+                meta_size = 0
+        entry_bytes = st.st_size + meta_size
+        remaining_bytes += entry_bytes
+        remaining_items.append((st.st_mtime, entry_bytes, mp4_path))
+
+    # 阶段 C：超过容量上限时按 mtime（最久未访问）从旧到新成对淘汰
+    if max_bytes_override is not None:
+        max_bytes = max(0, int(max_bytes_override))
+    else:
+        max_gb = normalize_cache_max_gb(None, config)
+        max_bytes = int(max_gb * (1024 ** 3)) if max_gb > 0 else 0
+
+    remaining_files = len(remaining_items)
+    if max_bytes > 0 and remaining_bytes > max_bytes:
+        remaining_items.sort(key=lambda item: (item[0], item[2].name))
+        for _mtime, entry_bytes, mp4_path in remaining_items:
+            if remaining_bytes <= max_bytes:
+                break
+            if _is_protected(mp4_path):
+                continue
+            ok, freed = _unlink_pair(mp4_path)
+            if ok:
+                removed_files += 1
+                freed_bytes += freed
+                remaining_files -= 1
+                remaining_bytes = max(0, remaining_bytes - entry_bytes)
+
+    if removed_files or freed_bytes:
+        logger.info(
+            f"转码缓存自动清理: 移除 {removed_files} 个视频缓存，"
+            f"释放 {freed_bytes / (1024 * 1024):.1f} MB，"
+            f"剩余 {remaining_files} 个 / {remaining_bytes / (1024 * 1024):.1f} MB"
+        )
+    return {
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+        "remaining_bytes": remaining_bytes,
+        "remaining_files": remaining_files,
+    }
+
+
+def clear_all_cache(
+    config,
+    *,
+    active_keys: Optional[set[str]] = None,
+    active_file_ids: Optional[set[int]] = None,
+) -> dict:
+    """一键清空所有非活跃转码缓存（.mp4 / .meta.json / 非活跃 .tmp.mp4）。"""
+    root = cache_dir(config)
+    if not root.is_dir():
+        return {"removed_files": 0, "freed_bytes": 0, "skipped_active": 0}
+
+    protected_keys = set(active_keys or ())
+    protected_fids = {int(x) for x in (active_file_ids or ())}
+    removed_files = 0
+    freed_bytes = 0
+    skipped_active = 0
+
+    def _is_protected(path: Path) -> bool:
+        key = _cache_key_from_name(path.name)
+        if key in protected_keys:
+            return True
+        fid = _parse_file_id_from_cache_name(path.name)
+        return fid is not None and fid in protected_fids
+
+    try:
+        entries = [p for p in root.iterdir() if p.is_file()]
+    except OSError as exc:
+        logger.warning(f"遍历转码缓存失败 {root}: {exc}")
+        return {"removed_files": 0, "freed_bytes": 0, "skipped_active": 0}
+
+    for path in entries:
+        if not path.name.endswith((".mp4", ".meta.json")):
+            continue
+        if _is_protected(path):
+            if path.name.endswith(".mp4") and not path.name.endswith(".tmp.mp4"):
+                skipped_active += 1
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            freed_bytes += size
+            if path.name.endswith(".mp4") and not path.name.endswith(".tmp.mp4"):
+                removed_files += 1
+        except OSError as exc:
+            logger.debug(f"跳过清理占用中的转码缓存 {path}: {exc}")
+
+    logger.info(
+        f"手动清空转码缓存: 删除 {removed_files} 个视频缓存，"
+        f"释放 {freed_bytes / (1024 * 1024):.1f} MB，跳过活跃 {skipped_active} 个"
+    )
+    return {
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+        "skipped_active": skipped_active,
+    }
+
+
 # ============================================================
 # 纯解析函数（单测直接调用，不依赖 ffmpeg）
 # ============================================================
@@ -740,11 +1142,18 @@ def _run_ffmpeg_once(
         target=_drain_stderr, daemon=True, name=f"transcode-stderr-{file_id}")
     drain_thread.start()
 
+    done_event = threading.Event()
+    with _active_procs_lock:
+        _force_cancel_ids.discard(file_id)
+        _active_procs[file_id] = (proc, done_event)
+
     canceled = False
     progress = 0
     try:
         for raw_line in proc.stdout:  # type: ignore[union-attr]
-            if cancel_check is not None and _safe_cancel(cancel_check):
+            with _active_procs_lock:
+                force_canceled = file_id in _force_cancel_ids
+            if force_canceled or (cancel_check is not None and _safe_cancel(cancel_check)):
                 canceled = True
                 break
             out_time_us = parse_out_time_us(raw_line)
@@ -756,12 +1165,20 @@ def _run_ffmpeg_once(
                 progress = 100
                 _emit_progress(on_progress, progress, "转码收尾")
     finally:
+        with _active_procs_lock:
+            if file_id in _force_cancel_ids:
+                canceled = True
         if canceled:
             _terminate(proc)
         drain_thread.join(timeout=_TERMINATE_WAIT_SEC)
         if proc.poll() is None:
             _terminate(proc)
         proc.wait()
+        with _active_procs_lock:
+            if _active_procs.get(file_id, (None, None))[0] is proc:
+                _active_procs.pop(file_id, None)
+            _force_cancel_ids.discard(file_id)
+        done_event.set()
 
     return proc.returncode, "".join(stderr_chunks), canceled, progress
 

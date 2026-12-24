@@ -378,7 +378,7 @@ function attachPullToRefresh(scroller, opts) {
 function attachFastTap(container, opts) {
   const T = G_TOKENS;
   let sx = 0, sy = 0, st = 0, touching = false, moved = false, multi = false;
-  let tapFiredAt = 0;
+  let tapFiredAt = -Infinity;
 
   function hitTest(target) {
     if (!target || !target.closest) return null;

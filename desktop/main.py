@@ -369,9 +369,10 @@ def main() -> None:
     app.setFont(QFont("Microsoft YaHei UI", 10))
     # 树展开/收起指示器由 FolderTreeView 自定义绘制（干净三角形 ▶/▼）
 
-    # 应用主题调色板
-    from app.ui.theme import apply_theme
-    apply_theme(app)
+    # 应用主题（token + 调色板 + 模板化 style.qss）
+    from app.ui.theme import apply_theme, apply_window_titlebar_theme
+    effective_theme = apply_theme(app)
+    logger.info(f"已应用桌面主题: {effective_theme}")
 
     # 设置应用图标
     icon_path = Path(__file__).parent / "app" / "resources" / "icon.png"
@@ -379,14 +380,9 @@ def main() -> None:
         app.setWindowIcon(QIcon(str(icon_path)))
         logger.info(f"已加载应用图标: {icon_path}")
 
-    # 加载现代化样式表
-    style_path = Path(__file__).parent / "app" / "ui" / "style.qss"
-    if style_path.exists():
-        app.setStyleSheet(style_path.read_text(encoding="utf-8"))
-        logger.info(f"已加载样式表: {style_path}")
-
     from app.ui.main_window import MainWindow
     main_window = MainWindow(config)
+    apply_window_titlebar_theme(main_window)
     main_window.show()
 
     # Web/API 改了配置（数据根/缓存目录）时把新配置送回 GUI。

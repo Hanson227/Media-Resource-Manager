@@ -22,7 +22,8 @@ from typing import Optional, Sequence
 from app.db.engine import DatabaseManager
 from app.db import queries as q
 from app.services import file_ops
-from app.utils.constants import ExcludeReason
+from app.utils.constants import ExcludeReason, FolderRuleType
+from app.utils.file_helpers import normalize_path
 from app.utils.media_types import is_media_file
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ __all__ = [
     "UnitActionResult", "merge_units", "split_unit", "mark_manual_unit",
     "unmark_manual_unit", "exclude_unit", "restore_excluded_unit",
     "set_cover", "clear_cover", "rename_unit", "delete_unit", "delete_file",
+    "set_folder_rule", "clear_folder_rule",
 ]
 
 
@@ -114,6 +116,147 @@ def split_unit(unit_id: int, *, config=None) -> UnitActionResult:
         return _fail(f"拆分失败: {e}")
 
 
+def _find_owning_root(session, folder_path: str):
+    """查找包含 folder_path 的最深已注册媒体库根目录（Windows 大小写不敏感）。"""
+    target = str(normalize_path(Path(folder_path))).rstrip("\\/").lower()
+    if not target:
+        return None
+    best = None
+    best_len = -1
+    for root in q.get_all_roots(session) or ():
+        r = str(normalize_path(Path(root.path))).rstrip("\\/").lower()
+        if not r:
+            continue
+        if target == r or target.startswith(r + "\\") or target.startswith(r + "/"):
+            if len(r) > best_len:
+                best = root
+                best_len = len(r)
+    return best
+
+
+def _is_files_only_delete_unit(session, unit, unit_path: str, file_paths: Sequence[str]) -> bool:
+    """高危防护：判断删除该单元时是否必须“只删文件、绝不删目录”。
+
+    任一条件成立即返回 True：
+      1. 显式标记为散落文件单元（is_loose）；
+      2. unit_path 恰好是某个媒体库根目录；
+      3. 数据库中存在位于 unit_path 下的其他子单元；
+      4. 磁盘目录包含非隐藏子目录，且单元名下所有文件都直接位于 unit_path 本层。
+    """
+    if bool(getattr(unit, "is_loose", False)):
+        return True
+    norm_u = str(unit_path or "").rstrip("\\/").lower()
+    for root in q.get_all_roots(session) or ():
+        if str(root.path or "").rstrip("\\/").lower() == norm_u:
+            return True
+    if q.has_descendant_units(session, unit_path, exclude_unit_id=unit.id):
+        return True
+    p = Path(unit_path)
+    if file_paths and p.is_dir():
+        try:
+            all_direct = all(
+                str(Path(fp).parent).rstrip("\\/").lower() == norm_u
+                for fp in file_paths
+            )
+            if all_direct and any(
+                e.is_dir() and not e.name.startswith(".") for e in p.iterdir()
+            ):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def set_folder_rule(folder_path: str, rule_type: str, *, config=None,
+                    note: Optional[str] = None,
+                    rescan: bool = True) -> UnitActionResult:
+    """设置人工目录识别规则并按需重扫所属根目录（GUI 与 API 唯一实现）。"""
+    valid_types = (FolderRuleType.FORCE_UNIT.value, FolderRuleType.FORCE_CONTAINER.value)
+    if rule_type not in valid_types:
+        return _fail(f"不支持的目录规则类型: {rule_type}")
+    raw = str(folder_path or "").strip()
+    if not raw:
+        return _fail("目录路径为空")
+    norm_path = str(normalize_path(Path(raw)))
+    folder = Path(norm_path)
+    if not folder.is_dir():
+        return _fail(f"目录不存在: {folder}")
+    try:
+        with DatabaseManager.session() as session:
+            owner = _find_owning_root(session, norm_path)
+            if owner is None:
+                return _fail("该目录不属于任何已注册的媒体库根目录")
+            owner_path = owner.path
+            q.upsert_folder_rule(session, norm_path, rule_type, note=note)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"写入目录规则失败: {e}", exc_info=True)
+        return _fail(f"设置目录规则失败: {e}")
+
+    rescan_info = {}
+    if rescan and config is not None:
+        try:
+            from app.services.scan_service import run_scan
+            outcome = run_scan(config, Path(owner_path), enforce_root_guard=False)
+            if outcome.saved:
+                rescan_info = {
+                    "unit_count": len(outcome.result.units) if outcome.result else 0,
+                    "new_files": outcome.saved.new_files,
+                    "moved_files": outcome.saved.moved_files,
+                }
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"设置规则后重扫失败: {e}", exc_info=True)
+            return _fail(f"规则已保存，但重新扫描失败: {e}")
+
+    label = "锁定为整单元" if rule_type == FolderRuleType.FORCE_UNIT.value else "拆分为分类目录"
+    return UnitActionResult(
+        ok=True,
+        message=f"已将「{folder.name or folder}」设为：{label}",
+        changed={"path": norm_path, "rule_type": rule_type, **rescan_info},
+    )
+
+
+def clear_folder_rule(folder_path: str, *, config=None,
+                      rescan: bool = True) -> UnitActionResult:
+    """清除人工目录识别规则并按需重扫恢复自动判定。"""
+    raw = str(folder_path or "").strip()
+    if not raw:
+        return _fail("目录路径为空")
+    norm_path = str(normalize_path(Path(raw)))
+    try:
+        with DatabaseManager.session() as session:
+            owner = _find_owning_root(session, norm_path)
+            owner_path = owner.path if owner else None
+            removed = q.delete_folder_rule(session, norm_path)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"清除目录规则失败: {e}", exc_info=True)
+        return _fail(f"清除目录规则失败: {e}")
+
+    if not removed:
+        return UnitActionResult(ok=True, message="该目录当前没有自定义规则",
+                                changed={"path": norm_path, "removed": False})
+
+    rescan_info = {}
+    if rescan and config is not None and owner_path and Path(owner_path).is_dir():
+        try:
+            from app.services.scan_service import run_scan
+            outcome = run_scan(config, Path(owner_path), enforce_root_guard=False)
+            if outcome.saved:
+                rescan_info = {
+                    "unit_count": len(outcome.result.units) if outcome.result else 0,
+                    "moved_files": outcome.saved.moved_files,
+                }
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"清除规则后重扫失败: {e}", exc_info=True)
+            return _fail(f"规则已清除，但重新扫描失败: {e}")
+
+    name = Path(norm_path).name or norm_path
+    return UnitActionResult(
+        ok=True,
+        message=f"已恢复「{name}」为自动识别",
+        changed={"path": norm_path, "removed": True, **rescan_info},
+    )
+
+
 def mark_manual_unit(folder_path: str, *, config=None) -> UnitActionResult:
     """把某个文件夹标记为资源单元（不存在则新建手动单元）。
 
@@ -128,13 +271,19 @@ def mark_manual_unit(folder_path: str, *, config=None) -> UnitActionResult:
     try:
         with DatabaseManager.session() as session:
             unit = q.get_unit_by_path(session, path_text)
+            owner = _find_owning_root(session, path_text)
+            if owner is not None:
+                q.upsert_folder_rule(
+                    session, str(normalize_path(folder)),
+                    FolderRuleType.FORCE_UNIT.value,
+                )
             if unit is not None:
                 q.mark_unit_manual(session, unit.id, True)
                 q.set_unit_starred(session, unit.id, True)
                 return UnitActionResult(ok=True, unit_ids=(unit.id,),
                                         message=f"已标记: {unit.name}")
             roots = q.get_all_roots(session) or []
-            root_id = roots[0].id if roots else None
+            root_id = owner.id if owner is not None else (roots[0].id if roots else None)
             if not root_id:
                 return _fail("还没有媒体库根目录，请先添加媒体库")
             # 采集目录内媒体文件的真实最新修改时间（排序要用）
@@ -323,8 +472,12 @@ def delete_unit(unit_id: int, *, mode: str = file_ops.MODE_TRASH,
                 return _fail(f"找不到资源单元 (ID={unit_id})")
             unit_path = unit.path
             files = q.get_files_by_unit(session, unit_id) or []
-            file_ids = [f.id for f in files]
-            file_count = len(files)
+            file_entries = [(f.id, f.path) for f in files]
+            file_ids = [fid for fid, _ in file_entries]
+            file_count = len(file_entries)
+            files_only = _is_files_only_delete_unit(
+                session, unit, unit_path, [fp for _, fp in file_entries],
+            )
     except Exception as e:  # noqa: BLE001
         logger.error(f"查询待删除单元失败: {e}", exc_info=True)
         return _fail(f"查询单元信息失败: {e}")
@@ -333,6 +486,53 @@ def delete_unit(unit_id: int, *, mode: str = file_ops.MODE_TRASH,
         return _fail(
             f"磁盘{file_ops.OFFLINE_REASON}: {file_ops.volume_label(unit_path)}"
             "（请先连接该磁盘再删除）")
+
+    if mode != file_ops.MODE_RECORD and file_ids:
+        from app.services import transcode_service
+        transcode_service.cancel_running_for_files(file_ids)
+
+    if files_only and mode != file_ops.MODE_RECORD:
+        # 散落单元/根目录/含子目录的混合目录：严禁删除目录本身，只逐个删名下文件！
+        deleted_ids: list[int] = []
+        failed: list[str] = []
+        for fid, fpath in file_entries:
+            fok, freason = file_ops.apply_mode(fpath, mode)
+            if fok:
+                deleted_ids.append(fid)
+            else:
+                failed.append(f"{Path(fpath).name}: {freason}")
+        if deleted_ids:
+            try:
+                _purge_thumbnails(deleted_ids, unit_path, config)
+                with DatabaseManager.session() as session:
+                    for fid in deleted_ids:
+                        q.delete_media_file(session, fid)
+                    if not failed:
+                        q.delete_resource_unit(session, unit_id)
+                    else:
+                        q.refresh_unit_stats(session, [unit_id])
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"散落文件已删盘但删库失败 unit_id={unit_id}: {e}", exc_info=True)
+                return _fail(f"数据库记录更新失败: {e}")
+        elif not file_entries:
+            with DatabaseManager.session() as session:
+                q.delete_resource_unit(session, unit_id)
+        if failed:
+            return UnitActionResult(
+                ok=False, unit_ids=(unit_id,),
+                message=f"部分散落文件删除失败（已删 {len(deleted_ids)}/{file_count} 个，目录已保留）: {'; '.join(failed[:3])}",
+                changed={"file_count": len(deleted_ids), "mode": mode, "files_only": True},
+            )
+        verb = (
+            "已将本层散落文件移至回收站（子目录已保留）"
+            if mode == file_ops.MODE_TRASH
+            else "已永久删除本层散落文件（子目录已保留）"
+        )
+        return UnitActionResult(
+            ok=True, unit_ids=(unit_id,),
+            message=f"{verb}（{file_count} 个文件）",
+            changed={"file_count": file_count, "mode": mode, "files_only": True},
+        )
 
     ok, reason = file_ops.apply_mode(unit_path, mode)
     if not ok:
@@ -389,6 +589,10 @@ def delete_file(file_id: int, *, mode: str = file_ops.MODE_TRASH,
         return _fail(
             f"磁盘{file_ops.OFFLINE_REASON}: {file_ops.volume_label(file_path)}"
             "（请先连接该磁盘再删除）")
+
+    if mode != file_ops.MODE_RECORD:
+        from app.services import transcode_service
+        transcode_service.cancel_running_for_files([file_id])
 
     ok, reason = file_ops.apply_mode(file_path, mode)
     if not ok:

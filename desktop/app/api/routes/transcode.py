@@ -109,6 +109,18 @@ def _invalidate_transcode_stream_cache(file_id: int, height: Optional[int] = Non
             _transcode_stream_cache.pop(k, None)
 
 
+def clear_all_stream_cache() -> None:
+    """清空所有已缓存的转码流句柄映射（批量清理/淘汰后调用）。"""
+    with _transcode_stream_lock:
+        _transcode_stream_cache.clear()
+
+
+def active_transcode_file_ids() -> set[int]:
+    """返回当前正在转码中的 file_id 集合（保护活跃任务免被淘汰/清空）。"""
+    with _running_lock:
+        return set(_running.keys())
+
+
 def _get_cached_transcode_stream(file_id: int, height: int) -> Optional[tuple[Path, str]]:
     eng = getattr(DatabaseManager, "_engine", None)
     if eng is None:
@@ -229,6 +241,16 @@ def _run_transcode_task(file_id: int, config, task_id: str,
     registry.update(task_id, status="running", started_at=time.time(),
                     phase="transcoding")
     try:
+        try:
+            prune_res = ts.prune_cache(
+                config,
+                active_file_ids=active_transcode_file_ids() | {file_id},
+            )
+            if prune_res.get("removed_files"):
+                clear_all_stream_cache()
+        except Exception as exc:  # noqa: BLE001 — 自动淘汰异常不阻断主转码
+            logger.debug(f"转码前缓存清理跳过: {exc}")
+
         def on_progress(percent: int, message: str) -> None:
             _set_running_progress(file_id, percent, message)
             registry.update(task_id, progress=int(percent), message=message)
@@ -240,6 +262,16 @@ def _run_transcode_task(file_id: int, config, task_id: str,
             cancel_check=lambda: registry.is_cancel_requested(task_id),
             max_height=max_height,
         )
+        if result.status == ts.STATUS_DONE:
+            try:
+                prune_res = ts.prune_cache(
+                    config,
+                    active_file_ids=active_transcode_file_ids() | {file_id},
+                )
+                if prune_res.get("removed_files"):
+                    clear_all_stream_cache()
+            except Exception as exc:  # noqa: BLE001 — 自动淘汰异常不阻断完成状态
+                logger.debug(f"转码后缓存清理跳过: {exc}")
         _finish_task(task_id, result)
     except Exception as exc:  # noqa: BLE001 — 线程体不能把异常放出去
         logger.exception(f"转码任务异常 file_id={file_id} task={task_id}")
@@ -462,6 +494,7 @@ def stream_transcoded(file_id: int, request: Request,
         dl_name = Path(source.filename).stem + ".mp4"
         _put_cached_transcode_stream(file_id, height, output, dl_name)
 
+    ts.touch_cache_access(output)
     return FileResponse(
         str(output),
         media_type="video/mp4",

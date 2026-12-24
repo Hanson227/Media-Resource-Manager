@@ -808,6 +808,91 @@ def test_api_background_task() -> None:
     check("转码不改动/不删除库记录", still_there)
 
 
+def test_transcode_cache_lru_and_settings_api() -> None:
+    """验证转码缓存容量上限、LRU 淘汰顺序、访问时间刷新、孤儿/残片清理及设置 API。"""
+    section("测试 10: 转码缓存自动容量上限与 LRU")
+    import os
+    from fastapi.testclient import TestClient
+    from app.api.server import create_app
+
+    root = ts.cache_dir(_CONFIG)
+    root.mkdir(parents=True, exist_ok=True)
+    # 先清掉前序测试遗留缓存，便于精确断言容量与数量
+    ts.clear_all_cache(_CONFIG)
+
+    now = time.time()
+    valid_ids = {101, 102, 103, 104}
+
+    def _make_fake_cache(fid: int, size_bytes: int, age_sec: int, *, status: str = "done") -> tuple[Path, Path]:
+        mp4 = root / f"{fid}_100_999_1080p.mp4"
+        meta = root / f"{fid}_100_999_1080p.meta.json"
+        mp4.write_bytes(b"x" * size_bytes)
+        meta.write_text(json.dumps({"status": status, "file_id": fid}), encoding="utf-8")
+        mt = now - age_sec
+        os.utime(mp4, (mt, mt))
+        os.utime(meta, (mt, mt))
+        return mp4, meta
+
+    old_mp4, old_meta = _make_fake_cache(101, 4000, age_sec=7200)
+    mid_mp4, mid_meta = _make_fake_cache(102, 4000, age_sec=3600)
+    new_mp4, new_meta = _make_fake_cache(103, 4000, age_sec=600)
+    active_mp4, _active_meta = _make_fake_cache(104, 4000, age_sec=9999)
+    orphan_mp4, orphan_meta = _make_fake_cache(999999, 3000, age_sec=10)
+    stale_tmp = root / "101_100_999_1080p.tmp.mp4"
+    stale_tmp.write_bytes(b"t" * 500)
+    os.utime(stale_tmp, (now - ts.STALE_TMP_AGE_SEC - 100, now - ts.STALE_TMP_AGE_SEC - 100))
+
+    # 刷新最旧 101 的访问时间 → 淘汰顺序应先删 102（104 处于活跃保护中不删）
+    touched = ts.touch_cache_access(old_mp4, min_interval_sec=3600)
+    check("touch_cache_access 刷新较旧缓存 mtime", touched is True)
+    check("节流间隔内重复 touch 返回 False",
+          ts.touch_cache_access(old_mp4, min_interval_sec=3600) is False)
+
+    # 上限设为 12500 B（最多容纳 3 个 4000 B 文件；孤儿与超时 tmp 必须先清，104 活跃免删）
+    res = ts.prune_cache(
+        _CONFIG,
+        active_file_ids={104},
+        valid_file_ids=valid_ids,
+        max_bytes_override=12500,
+    )
+    check("孤儿缓存已成对清理", not orphan_mp4.exists() and not orphan_meta.exists())
+    check("超时 .tmp.mp4 已清理", not stale_tmp.exists())
+    check("活跃 file_id 即使最旧也免淘汰", active_mp4.exists())
+    check("未刷新的 102 被 LRU 优先淘汰（含 meta）", not mid_mp4.exists() and not mid_meta.exists())
+    check("刚刷新访问时间的 101 得以保留", old_mp4.exists() and old_meta.exists())
+    check("最新 103 得以保留", new_mp4.exists() and new_meta.exists())
+    check("prune_cache 返回释放统计", res["removed_files"] >= 3 and res["freed_bytes"] > 0)
+
+    # 测试 Settings API：GET /api/settings、POST /api/settings/transcode、POST /api/settings/clear-transcode-cache
+    cfg_file = _TMP / "tc_settings_config.json"
+    cfg_for_api = _CONFIG.with_updates(transcode_cache_max_gb=5.0)
+    app = create_app(cfg_for_api, runtime={"config_path": str(cfg_file)})
+    client = TestClient(app)
+
+    r_get = client.get("/api/settings")
+    check("GET /api/settings 返回 200", r_get.status_code == 200)
+    data = r_get.json()
+    check("GET /api/settings 含转码缓存统计",
+          data.get("transcode_cache_files") == 3
+          and data.get("transcode_cache_bytes", 0) >= 12000
+          and float(data.get("transcode_cache_max_gb")) == 5.0)
+
+    r_bad = client.post("/api/settings/transcode", json={"max_cache_gb": 999})
+    check("非法缓存上限返回 400", r_bad.status_code == 400)
+
+    r_set = client.post("/api/settings/transcode", json={"max_cache_gb": 10})
+    check("仅修改 max_cache_gb 返回 200", r_set.status_code == 200)
+    check("config.json 已持久化 transcode_cache_max_gb=10",
+          json.loads(cfg_file.read_text(encoding="utf-8")).get("transcode_cache_max_gb") == 10.0)
+    check("运行态配置同步更新为 10 GB",
+          app.state.config.transcode_cache_max_gb == 10.0)
+
+    r_clear = client.post("/api/settings/clear-transcode-cache")
+    check("POST /api/settings/clear-transcode-cache 返回 200", r_clear.status_code == 200)
+    st_after = ts.cache_stats(app.state.config)
+    check("一键清空后剩余 0 个视频缓存", st_after["file_count"] == 0 and st_after["total_bytes"] == 0)
+
+
 # ============================================================
 # main
 # ============================================================
@@ -832,6 +917,7 @@ def main() -> int:
         test_remux_fast_path_and_fallback()
         test_api_status_and_stream()
         test_api_background_task()
+        test_transcode_cache_lru_and_settings_api()
     except Exception as exc:  # noqa: BLE001 — 测试异常要报出来并计失败
         import traceback
         _failed += 1

@@ -15,6 +15,7 @@ from app.utils.constants import MediaType
 _IMAGE_EXTENSIONS: FrozenSet[str] = frozenset({
     '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp',
     '.tiff', '.tif', '.heic', '.heif', '.ico', '.jp2',
+    '.jfif', '.avif',
     '.cr2', '.nef', '.arw', '.dng', '.orf', '.rw2',
     '.pef', '.raf', '.3fr', '.x3f',
 })
@@ -113,14 +114,19 @@ def get_all_media_extensions() -> FrozenSet[str]:
 # 注意：mkv/avi/flv/ts 多数浏览器不原生支持，仍返回真实 MIME，前端据此提示
 # 「建议在桌面端播放」，而不是伪装成 mp4 让播放器静默失败。
 MIME_TYPES: dict[str, str] = {
-    ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jfif": "image/jpeg",
     ".png": "image/png", ".gif": "image/gif",
     ".webp": "image/webp", ".bmp": "image/bmp",
+    ".avif": "image/avif", ".ico": "image/x-icon", ".jp2": "image/jp2",
     ".mp4": "video/mp4", ".m4v": "video/mp4",
     ".mov": "video/quicktime", ".webm": "video/webm",
     ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
     ".flv": "video/x-flv", ".ts": "video/mp2t",
-    ".wmv": "video/x-ms-wmv",
+    ".mts": "video/mp2t", ".m2ts": "video/mp2t",
+    ".wmv": "video/x-ms-wmv", ".asf": "video/x-ms-asf",
+    ".rmvb": "application/vnd.rn-realmedia-vbr",
+    ".vob": "video/mpeg", ".ogv": "video/ogg",
+    ".3gp": "video/3gpp", ".mpg": "video/mpeg", ".mpeg": "video/mpeg",
     ".heic": "image/heic", ".heif": "image/heif",
 }
 

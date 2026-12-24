@@ -12,8 +12,7 @@
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtGui import QPalette, QColor
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QTabWidget, QWidget, QFormLayout,
     QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
@@ -22,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from config import AppConfig
-from app.ui.theme import BASE, TEXT, SURFACE_0, OVERLAY_0, INDIGO
+from app.ui import theme
 
 logger = logging.getLogger(__name__)
 
@@ -39,50 +38,68 @@ class SettingsDialog(QDialog):
 
     settings_saved = Signal(object)  # AppConfig
     data_root_migrated = Signal(object)  # AppConfig
+    about_requested = Signal()
+    theme_changed = Signal(str)
 
-    def __init__(self, config: AppConfig, parent=None) -> None:
-        """初始化设置对话框。
-
-        参数:
-            config: 当前应用配置。
-        """
+    def __init__(self, config: AppConfig, parent=None, *,
+                 embedded: bool = False) -> None:
+        """初始化设置对话框（embedded=True 时作为内嵌页面表单使用）。"""
         super().__init__(parent)
         self._config = config
+        self._embedded = bool(embedded)
         # 数据根迁移的目标（用户点了「迁移...」并成功后才有值）
         self._pending_data_root = None
         self._pending_db_path = None
         self._pending_thumb_dir = None
         self._migrate_worker = None
-        self.setWindowTitle("设置")
-        self.resize(560, 520)
+        self._save_hint_label: QLabel | None = None
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setObjectName("settingsEmbeddedHost")
+        else:
+            self.setWindowTitle("设置")
+            self.resize(560, 520)
 
         self._setup_ui()
         self._load_values()
 
-    def _setup_ui(self) -> None:
-        """构建选项卡式 UI。"""
-        palette = self.palette()
-        palette.setColor(QPalette.ColorRole.Window, QColor(BASE))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT))
-        palette.setColor(QPalette.ColorRole.Base, QColor(SURFACE_0))
-        palette.setColor(QPalette.ColorRole.Button, QColor(SURFACE_0))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor(TEXT))
-        palette.setColor(QPalette.ColorRole.Text, QColor(TEXT))
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(OVERLAY_0))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(INDIGO))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(TEXT))
-        self.setPalette(palette)
+    def reject(self) -> None:
+        """内嵌模式下吞掉 Esc/reject，避免整个设置页被隐藏。"""
+        if self._embedded:
+            return
+        super().reject()
 
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._embedded and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def reload_config(self, config: AppConfig) -> None:
+        """外部配置变化时刷新表单显示。"""
+        self._config = config
+        self._load_values()
+
+    def _setup_ui(self) -> None:
+        """构建选项卡式 UI（完全继承全局双主题 QSS）。"""
         layout = QVBoxLayout(self)
+        if self._embedded:
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(12)
 
         tabs = QTabWidget()
-        # 修复标签栏文字在深色主题下不可见的问题
-        tabs.setPalette(palette)
         self._tabs = tabs
 
-        # ==== 数据库选项卡 ====
+        # ==== 外观与数据库选项卡 ====
         db_tab = QWidget()
         db_form = QFormLayout(db_tab)
+
+        self._theme_combo = QComboBox()
+        self._theme_combo.addItem("浅色（默认）", "light")
+        self._theme_combo.addItem("深色", "dark")
+        self._theme_combo.addItem("跟随系统", "system")
+        self._theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        db_form.addRow("界面主题:", self._theme_combo)
 
         db_path_layout = QHBoxLayout()
         self._db_path_edit = QLineEdit()
@@ -94,11 +111,11 @@ class SettingsDialog(QDialog):
 
         db_note = QLabel(
             "媒体库根目录的添加、扫描与移除在左侧「媒体库」页完成；\n"
-            "这里只控制数据库文件本身的位置。")
+            "这里只控制界面主题与数据库文件本身的位置。")
         db_note.setWordWrap(True)
         db_form.addRow(db_note)
 
-        tabs.addTab(db_tab, "媒体库")
+        tabs.addTab(db_tab, "通用与媒体库")
 
         # ==== 数据位置选项卡（便携版核心：数据可以放在移动盘上）====
         data_tab = QWidget()
@@ -134,7 +151,27 @@ class SettingsDialog(QDialog):
         data_form.addRow("缩略图缓存目录:", thumb_dir_layout)
 
         self._cache_stat_label = QLabel("—")
-        data_form.addRow("缓存占用:", self._cache_stat_label)
+        data_form.addRow("缩略图缓存占用:", self._cache_stat_label)
+
+        self._transcode_cache_max_spin = QDoubleSpinBox()
+        self._transcode_cache_max_spin.setRange(0.0, 500.0)
+        self._transcode_cache_max_spin.setSingleStep(1.0)
+        self._transcode_cache_max_spin.setDecimals(1)
+        self._transcode_cache_max_spin.setSpecialValueText("不限")
+        self._transcode_cache_max_spin.setSuffix(" GB")
+        self._transcode_cache_max_spin.setToolTip(
+            "Web/手机端转码缓存自动容量上限（默认 5 GB，0 表示不限）；超限按最久未访问自动清理")
+        data_form.addRow("转码缓存上限:", self._transcode_cache_max_spin)
+
+        tc_stat_layout = QHBoxLayout()
+        self._transcode_cache_stat_label = QLabel("—")
+        tc_stat_layout.addWidget(self._transcode_cache_stat_label)
+        clear_tc_btn = QPushButton("清空转码缓存")
+        clear_tc_btn.setToolTip("立即删除非活跃转码缓存（下次播放时按需重新生成）")
+        clear_tc_btn.clicked.connect(self._on_clear_transcode_cache)
+        tc_stat_layout.addWidget(clear_tc_btn)
+        tc_stat_layout.addStretch()
+        data_form.addRow("转码缓存占用:", tc_stat_layout)
 
         data_note = QLabel(
             "便携用法：把数据根指向移动硬盘上的目录，程序会在该目录留下标记文件；\n"
@@ -266,13 +303,49 @@ class SettingsDialog(QDialog):
         layout.addWidget(tabs)
 
         # ==== 按钮 ====
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok |
-            QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self._on_save)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        if self._embedded:
+            action_bar = QHBoxLayout()
+            about_btn = QPushButton("关于")
+            about_btn.clicked.connect(self.about_requested.emit)
+            action_bar.addWidget(about_btn)
+
+            self._save_hint_label = QLabel("")
+            self._save_hint_label.setObjectName("settingsSaveHint")
+            action_bar.addWidget(self._save_hint_label)
+            action_bar.addStretch(1)
+
+            reset_btn = QPushButton("撤销修改")
+            reset_btn.clicked.connect(self._load_values)
+            action_bar.addWidget(reset_btn)
+
+            save_btn = QPushButton("保存设置")
+            save_btn.setObjectName("primaryBtn")
+            save_btn.clicked.connect(self._on_save)
+            action_bar.addWidget(save_btn)
+            layout.addLayout(action_bar)
+        else:
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok |
+                QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(self._on_save)
+            buttons.rejected.connect(self.reject)
+            layout.addWidget(buttons)
+
+    def _on_theme_combo_changed(self) -> None:
+        mode = self._theme_combo.currentData()
+        if mode:
+            self.theme_changed.emit(str(mode))
+
+    def sync_theme_combo(self, mode: str) -> None:
+        """同步主题下拉框显示（不重复触发信号）。"""
+        if not hasattr(self, "_theme_combo"):
+            return
+        idx = self._theme_combo.findData(mode)
+        if idx >= 0 and idx != self._theme_combo.currentIndex():
+            self._theme_combo.blockSignals(True)
+            self._theme_combo.setCurrentIndex(idx)
+            self._theme_combo.blockSignals(False)
 
     def set_current_tab(self, index: int) -> None:
         """打开时直接定位到某个分区（供一级导航的设置卡片使用）。"""
@@ -282,6 +355,7 @@ class SettingsDialog(QDialog):
     def _load_values(self) -> None:
         """从当前配置加载值到界面。"""
         cfg = self._config
+        self.sync_theme_combo(theme.get_theme_mode())
         self._db_path_edit.setText(str(cfg.db_path))
         self._thumb_size_spin.setValue(cfg.thumbnail_max_size)
         self._thumb_quality_spin.setValue(cfg.thumbnail_quality)
@@ -300,6 +374,9 @@ class SettingsDialog(QDialog):
             str(cfg.data_root) if cfg.data_root else "（未设置：使用应用目录）")
         self._thumb_dir_edit.setText(str(cfg.thumbnail_cache_dir))
         self._refresh_cache_stat(str(cfg.thumbnail_cache_dir))
+        self._transcode_cache_max_spin.setValue(
+            float(getattr(cfg, "transcode_cache_max_gb", 5.0)))
+        self._refresh_transcode_cache_stat()
         idx = self._heic_source_combo.findData(
             getattr(cfg, "heic_source_action", "trash"))
         self._heic_source_combo.setCurrentIndex(idx if idx >= 0 else 0)
@@ -318,6 +395,43 @@ class SettingsDialog(QDialog):
             self._cache_stat_label.setText(f"{files} 个文件 · {format_size(total)}")
         except Exception:  # noqa: BLE001 — 只是展示信息
             self._cache_stat_label.setText("—")
+
+    def _refresh_transcode_cache_stat(self) -> None:
+        """显示转码缓存目录的占用与当前容量上限。"""
+        try:
+            from app.services import transcode_service as ts
+            from app.utils.file_helpers import format_size
+
+            st = ts.cache_stats(self._config)
+            cap = "不限" if st["max_gb"] <= 0 else f"{st['max_gb']:g} GB"
+            self._transcode_cache_stat_label.setText(
+                f"{st['file_count']} 个视频 · {format_size(st['total_bytes'])} / 上限 {cap}"
+            )
+        except Exception:  # noqa: BLE001 — 只是展示信息
+            self._transcode_cache_stat_label.setText("—")
+
+    @Slot()
+    def _on_clear_transcode_cache(self) -> None:
+        """手动清空转码缓存（槽函数层弹二次确认框）。"""
+        reply = QMessageBox.question(
+            self, "清空转码缓存",
+            "将删除所有已缓存的 Web 转码 MP4 文件（不影响原视频，下次需要时会自动重转）。\n\n确定继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            from app.services import transcode_service as ts
+            res = ts.clear_all_cache(self._config)
+            freed_mb = res["freed_bytes"] / (1024 * 1024)
+            QMessageBox.information(
+                self, "清理完成",
+                f"已清理 {res['removed_files']} 个转码缓存（释放 {freed_mb:.1f} MB）。",
+            )
+            self._refresh_transcode_cache_stat()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "清理失败", f"清理转码缓存失败: {e}")
 
     def _on_migrate_data_root(self) -> None:
         """把数据（数据库/缩略图/PIN）迁移到用户选择的目录。
@@ -472,6 +586,7 @@ class SettingsDialog(QDialog):
             watcher_debounce_ms=self._watcher_debounce_spin.value(),
             preview_seek_percent=self._seek_percent_spin.value(),
             transcode_max_height=self._transcode_quality_combo.currentData(),
+            transcode_cache_max_gb=self._transcode_cache_max_spin.value(),
             web_pin=self._web_pin_edit.text(),
             heic_jpeg_quality=self._heic_quality_spin.value(),
             heic_source_action=self._heic_source_combo.currentData(),
@@ -499,8 +614,18 @@ class SettingsDialog(QDialog):
             updates["thumbnail_cache_dir"] = self._pending_thumb_dir
 
         new_config = self._config.with_updates(**updates)
+        self._config = new_config
         self.settings_saved.emit(new_config)
-        self.accept()
+        if self._embedded:
+            if self._save_hint_label is not None:
+                self._save_hint_label.setText("已保存")
+                QTimer.singleShot(
+                    2200,
+                    lambda: self._save_hint_label.setText("")
+                    if self._save_hint_label is not None else None,
+                )
+        else:
+            self.accept()
 
     @staticmethod
     def _browse_file(line_edit: QLineEdit, filter_str: str) -> None:

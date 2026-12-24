@@ -110,6 +110,7 @@ class UnitItem(BaseModel):
     file_count: int
     total_size: int
     is_manual: bool = False
+    is_loose: bool = False
     is_starred: bool = False
     status: str = "active"
     library_root_id: Optional[int] = None
@@ -118,6 +119,12 @@ class UnitItem(BaseModel):
     created_at: Optional[str] = None
     content_modified_at: Optional[str] = None
     """单元内媒体文件的最新真实修改时间（ISO 格式）；None 表示未采集。"""
+    relative_dir: str = ""
+    """单元在媒体库根目录下的分类路径（如 '分类反差 / F1417 / SAB'）。"""
+    rule_type: Optional[str] = None
+    """该目录上的人工识别规则（force_unit / force_container / None）。"""
+    volume_present: bool = True
+    """该单元所在磁盘/卷当前是否已连接（离线盘仍可浏览已有缩略图）。"""
 
 
 class UnitListResponse(BaseModel):
@@ -430,11 +437,22 @@ class SettingsResponse(BaseModel):
     """Web 端按需转码的目标最大高度（0=原画）；默认 1080p。"""
     transcode_height_options: list[int] = [0, 480, 720, 1080, 1440, 2160]
     """可选画质，供前端渲染下拉/按钮组。"""
+    transcode_cache_dir: str = ""
+    """转码缓存目录路径。"""
+    transcode_cache_files: int = 0
+    """当前已缓存转码视频文件数。"""
+    transcode_cache_bytes: int = 0
+    """当前转码缓存总占用（字节）。"""
+    transcode_cache_max_gb: float = 5.0
+    """转码缓存自动容量上限（GB；0=不限）。"""
+    transcode_cache_gb_options: list[float] = [0.0, 2.0, 5.0, 10.0, 20.0, 50.0]
+    """预设容量上限选项（GB）。"""
 
 
 class TranscodeQualityRequest(BaseModel):
-    """`POST /api/settings/transcode` 请求体。"""
-    max_height: int = Field(..., description="目标最大高度（像素），0 表示原画")
+    """`POST /api/settings/transcode` 请求体（可单独改画质、单独改缓存上限或一起改）。"""
+    max_height: Optional[int] = Field(default=None, description="目标最大高度（像素），0 表示原画")
+    max_cache_gb: Optional[float] = Field(default=None, description="转码缓存容量上限（GB），0 表示不限")
 
 
 class DataRootRequest(BaseModel):
@@ -593,3 +611,80 @@ class UnitRenameRequest(BaseModel):
     """给资源单元改名（只改库内显示名，不动磁盘目录）。"""
 
     name: str
+
+
+class FolderRuleRequest(BaseModel):
+    """设置人工目录识别规则请求体。"""
+
+    path: str
+    rule_type: str = Field(..., pattern="^(force_unit|force_container)$")
+    note: Optional[str] = None
+
+
+class FolderRuleDeleteRequest(BaseModel):
+    """清除人工目录识别规则请求体。"""
+
+    path: str
+
+
+class FolderRuleItem(BaseModel):
+    """人工目录识别规则项。"""
+
+    id: int
+    path: str
+    rule_type: str
+    note: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class FolderRuleListResponse(BaseModel):
+    """人工目录识别规则列表响应。"""
+
+    rules: list[FolderRuleItem] = []
+
+
+class CategoryTreeNode(BaseModel):
+    """多级分类树节点（已自动折叠单链套娃目录）。"""
+
+    name: str
+    display_name: str
+    path: str
+    relative_path: str
+    library_root_id: int
+    folded_paths: list[str] = []
+    rule_type: Optional[str] = None
+    unit_count: int = 0
+    total_files: int = 0
+    total_size: int = 0
+    starred_count: int = 0
+    cover_file_id: Optional[int] = None
+    volume_present: bool = True
+    categories: list["CategoryTreeNode"] = []
+    units: list[UnitItem] = []
+
+
+class RootTreeItem(BaseModel):
+    """单个媒体库根目录的多级分类树。"""
+
+    id: int
+    name: str
+    path: str
+    enabled: bool = True
+    volume_present: bool = True
+    rule_type: Optional[str] = None
+    unit_count: int = 0
+    total_files: int = 0
+    total_size: int = 0
+    starred_count: int = 0
+    categories: list[CategoryTreeNode] = []
+    units: list[UnitItem] = []
+
+
+class CategoryTreeResponse(BaseModel):
+    """多级分类树响应。"""
+
+    roots: list[RootTreeItem] = []
+
+
+CategoryTreeNode.model_rebuild()

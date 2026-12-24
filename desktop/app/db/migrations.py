@@ -14,13 +14,13 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError
 
 from app.db.engine import DatabaseManager
-from app.db.models import Base
+from app.db.models import Base, FolderRule
 from app.utils.constants import EvidenceKind, ExcludeReason, MatchLevel, MatchType
 
 logger = logging.getLogger(__name__)
 
 # 当前数据库 Schema 版本号
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 
 # v4→v5 重建 dedup_file_matches 用的建表语句。
 # SQLite 不支持就地修改 CHECK 约束，只能"新建表 → 拷数据 → 换名"重建；
@@ -323,6 +323,28 @@ def _migrate_v8_to_v9(engine) -> None:
     logger.info("迁移 v8→v9: resource_units 增加 exclude_reason（排除起因）")
 
 
+def _migrate_v9_to_v10(engine) -> None:
+    """v9→v10: resource_units 增加 is_loose，新增 folder_rules 表。
+
+    幂等：列/表已存在时直接跳过。
+    """
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "resource_units" in tables:
+        columns = [c["name"] for c in inspector.get_columns("resource_units")]
+        if "is_loose" not in columns:
+            with engine.connect() as conn:
+                conn.execute(text(
+                    "ALTER TABLE resource_units ADD COLUMN is_loose BOOLEAN "
+                    "NOT NULL DEFAULT 0"
+                ))
+                conn.commit()
+            logger.info("迁移 v9→v10: resource_units 增加 is_loose 列")
+    if "folder_rules" not in tables:
+        FolderRule.__table__.create(bind=engine, checkfirst=True)
+        logger.info("迁移 v9→v10: 创建 folder_rules 表")
+
+
 def migrate_db() -> None:
     """执行数据库迁移（当 Schema 版本变更时）。"""
     engine = DatabaseManager.get_engine()
@@ -418,6 +440,11 @@ def migrate_db() -> None:
         _migrate_v8_to_v9(engine)
         _set_schema_version(engine, 9)
         current = 9
+
+    if current < 10:
+        _migrate_v9_to_v10(engine)
+        _set_schema_version(engine, 10)
+        current = 10
 
     logger.info(f"数据库迁移完成，当前版本: v{current}")
 

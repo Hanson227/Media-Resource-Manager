@@ -15,8 +15,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
-# HEIC/HEIF 扩展名（与 core/heic_converter.HEIC_EXTENSIONS 同口径）
-_HEIC_LIKE_EXTENSIONS = frozenset({".heic", ".heif"})
+# HEIC/HEIF/AVIF 扩展名（与 core/heic_converter.HEIC_EXTENSIONS 同口径，AVIF 复用兼容注册）
+_HEIC_LIKE_EXTENSIONS = frozenset({".heic", ".heif", ".avif"})
 
 _HEIF_AVAILABLE: Optional[bool] = None
 """pillow-heif 是否可用（None = 还没试过）。"""

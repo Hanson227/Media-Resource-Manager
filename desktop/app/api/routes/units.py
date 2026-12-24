@@ -9,43 +9,134 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api.schemas import (
+    CategoryTreeResponse, FolderRuleDeleteRequest, FolderRuleItem,
+    FolderRuleListResponse, FolderRuleRequest, RootTreeItem,
     StatusResponse, UnitCoverRequest, UnitItem, UnitListResponse,
     UnitMarkRequest, UnitMergeRequest, UnitRenameRequest,
+)
+from app.core.tree_builder import (
+    UnitSummary, build_file_subdir_groups, build_library_trees,
+    compute_file_sub_dir, compute_unit_relative_dir,
 )
 from app.db.engine import DatabaseManager
 from app.db import queries as q
 from app.db.models import MediaFile
 from app.services import unit_service
-from app.services.file_ops import MODE_PATTERN, MODE_TRASH
+from app.services.dedup_gate import acquire_dedup_gate, release_dedup_gate
+from app.services.file_ops import MODE_PATTERN, MODE_TRASH, volume_available
+from app.utils import paths as app_paths
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/units", tags=["资源单元"])
 
 
+def _rule_key(path: str) -> str:
+    return str(path or "").strip().rstrip("\\/").lower()
+
+
+def _make_volume_checker():
+    """构造单次请求级按卷缓存的在线探测函数（避免逐单元重复 stat 磁盘）。"""
+    cache: dict[str, bool] = {}
+
+    def _is_present(path: str) -> bool:
+        if not path:
+            return True
+        vol = app_paths.volume_of(path)
+        key = vol.casefold() if vol else ""
+        if key not in cache:
+            cache[key] = bool(volume_available(path))
+        return cache[key]
+
+    return _is_present
+
+
+def _to_unit_item(u, root_map: dict, cover_map: dict, rules_map: dict,
+                  is_volume_present=None) -> UnitItem:
+    root = root_map.get(u.library_root_id)
+    root_path = root.path if root else ""
+    root_name = Path(root_path).name or root_path if root_path else None
+    is_loose = bool(getattr(u, "is_loose", False))
+    rel_dir = compute_unit_relative_dir(u.path, root_path, is_loose=is_loose) if root_path else ""
+    vol_present = bool(is_volume_present(u.path)) if is_volume_present else True
+    return UnitItem(
+        id=u.id, name=u.name, path=u.path,
+        file_count=u.file_count, total_size=u.total_size,
+        is_manual=u.is_manual, is_loose=is_loose, is_starred=u.is_starred,
+        status=u.status,
+        library_root_id=u.library_root_id,
+        library_root_name=root_name,
+        cover_file_id=cover_map[u.id][0] if u.id in cover_map else None,
+        created_at=u.created_at.isoformat() if u.created_at else None,
+        content_modified_at=(
+            u.content_modified_at.isoformat()
+            if u.content_modified_at else None
+        ),
+        relative_dir=rel_dir,
+        rule_type=rules_map.get(_rule_key(u.path)),
+        volume_present=vol_present,
+    )
+
+
 @router.get("", response_model=UnitListResponse)
 def list_units():
-    """列出所有活跃状态的资源单元（封面与根名批量查询，避免 N+1）。"""
+    """列出所有活跃状态的资源单元（封面、根名与目录规则批量查询，避免 N+1）。"""
     try:
+        is_present = _make_volume_checker()
         with DatabaseManager.session() as session:
             units = q.get_all_active_units(session)
             unit_ids = [u.id for u in units]
-
-            # 每个单元的封面文件（手动封面 > 有人脸优先 > 首个文件，批量查询防 N+1）
             cover_map = q.get_unit_cover_files(session, unit_ids)
-
-            # 根目录名（单次查询）
             root_map = {r.id: r for r in q.get_all_roots(session)}
+            rules_map = {
+                _rule_key(r.path): r.rule_type
+                for r in q.get_all_folder_rules(session)
+            }
+            items = [_to_unit_item(u, root_map, cover_map, rules_map, is_present) for u in units]
+            return UnitListResponse(units=items)
+    except Exception as e:
+        logger.error(f"操作失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
 
-            items = [
-                UnitItem(
-                    id=u.id, name=u.name, path=u.path,
-                    file_count=u.file_count, total_size=u.total_size,
-                    is_manual=u.is_manual, is_starred=u.is_starred,
-                    status=u.status,
+
+@router.get("/tree", response_model=CategoryTreeResponse)
+def get_units_tree():
+    """返回折叠单链套娃目录后的多级分类树（与桌面端共用 tree_builder）。"""
+    try:
+        is_present = _make_volume_checker()
+        with DatabaseManager.session() as session:
+            roots = q.get_all_roots(session)
+            units = q.get_all_active_units(session)
+            unit_ids = [u.id for u in units]
+            cover_map = q.get_unit_cover_files(session, unit_ids)
+            rules_rows = q.get_all_folder_rules(session)
+            rules_dict = {r.path: r.rule_type for r in rules_rows}
+            root_map = {r.id: r for r in roots}
+
+            root_dicts = [
+                {
+                    "id": r.id,
+                    "path": r.path,
+                    "name": Path(r.path).name or r.path,
+                    "enabled": bool(r.enabled),
+                    "volume_present": is_present(r.path),
+                }
+                for r in roots
+            ]
+            unit_summaries = [
+                UnitSummary(
+                    id=u.id,
+                    name=u.name,
+                    path=u.path,
+                    file_count=u.file_count or 0,
+                    total_size=u.total_size or 0,
+                    is_manual=bool(u.is_manual),
+                    is_loose=bool(getattr(u, "is_loose", False)),
+                    is_starred=bool(u.is_starred),
+                    status=u.status or "active",
                     library_root_id=u.library_root_id,
                     library_root_name=(
-                        Path(root_map[u.library_root_id].path).name
+                        Path(root_map[u.library_root_id].path).name or root_map[u.library_root_id].path
                         if u.library_root_id in root_map else None
                     ),
                     cover_file_id=cover_map[u.id][0] if u.id in cover_map else None,
@@ -54,13 +145,69 @@ def list_units():
                         u.content_modified_at.isoformat()
                         if u.content_modified_at else None
                     ),
+                    volume_present=is_present(u.path),
                 )
                 for u in units
             ]
-            return UnitListResponse(units=items)
+            trees = build_library_trees(root_dicts, unit_summaries, rules_dict)
+            return CategoryTreeResponse(
+                roots=[RootTreeItem(**t.to_dict()) for t in trees]
+            )
     except Exception as e:
-        logger.error(f"操作失败: {e}", exc_info=True)
+        logger.error(f"构建分类树失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="内部服务器错误")
+
+
+@router.get("/folder-rules", response_model=FolderRuleListResponse)
+def list_folder_rules():
+    """列出所有持久化的人工目录识别规则。"""
+    with DatabaseManager.session() as session:
+        rows = q.get_all_folder_rules(session)
+        return FolderRuleListResponse(
+            rules=[
+                FolderRuleItem(
+                    id=r.id, path=r.path, rule_type=r.rule_type, note=r.note,
+                    created_at=r.created_at.isoformat() if r.created_at else None,
+                    updated_at=r.updated_at.isoformat() if r.updated_at else None,
+                )
+                for r in rows
+            ]
+        )
+
+
+@router.post("/folder-rules")
+def set_folder_rule(payload: FolderRuleRequest, request: Request):
+    """设置人工目录识别规则并触发所属根目录重扫。"""
+    if not acquire_dedup_gate():
+        raise HTTPException(status_code=409, detail="已有扫描/查重/转换任务正在运行，请稍后再试")
+    try:
+        cfg = getattr(request.app.state, "config", None)
+        result = unit_service.set_folder_rule(
+            payload.path, payload.rule_type, config=cfg,
+            note=payload.note, rescan=(cfg is not None),
+        )
+    finally:
+        release_dedup_gate()
+    if not result.ok:
+        raise HTTPException(status_code=409, detail=result.message)
+    return {"success": True, "message": result.message, "changed": dict(result.changed)}
+
+
+@router.delete("/folder-rules")
+def delete_folder_rule(payload: FolderRuleDeleteRequest, request: Request):
+    """清除人工目录识别规则并触发所属根目录重扫恢复自动识别。"""
+    if not acquire_dedup_gate():
+        raise HTTPException(status_code=409, detail="已有扫描/查重/转换任务正在运行，请稍后再试")
+    try:
+        cfg = getattr(request.app.state, "config", None)
+        result = unit_service.clear_folder_rule(
+            payload.path, config=cfg, rescan=(cfg is not None),
+        )
+    finally:
+        release_dedup_gate()
+    if not result.ok:
+        raise HTTPException(status_code=409, detail=result.message)
+    return {"success": True, "message": result.message, "changed": dict(result.changed)}
 
 
 @router.post("/merge")
@@ -121,21 +268,12 @@ def get_unit(unit_id: int):
             if not u:
                 raise HTTPException(status_code=404, detail=f"单元不存在: {unit_id}")
             cover_map = q.get_unit_cover_files(session, [unit_id])
-            cover_file_id = cover_map[unit_id][0] if unit_id in cover_map else None
-            return UnitItem(
-                id=u.id, name=u.name, path=u.path,
-                file_count=u.file_count, total_size=u.total_size,
-                is_manual=u.is_manual, is_starred=u.is_starred,
-                status=u.status,
-                library_root_id=u.library_root_id,
-                library_root_name=Path(u.library_root.path).name if u.library_root else None,
-                cover_file_id=cover_file_id,
-                created_at=u.created_at.isoformat() if u.created_at else None,
-                content_modified_at=(
-                    u.content_modified_at.isoformat()
-                    if u.content_modified_at else None
-                ),
-            )
+            root_map = {r.id: r for r in q.get_all_roots(session)}
+            rules_map = {
+                _rule_key(r.path): r.rule_type
+                for r in q.get_all_folder_rules(session)
+            }
+            return _to_unit_item(u, root_map, cover_map, rules_map)
     except HTTPException:
         raise
     except Exception as e:
@@ -152,10 +290,12 @@ def get_unit_files(unit_id: int):
             if not u:
                 raise HTTPException(status_code=404, detail=f"单元不存在: {unit_id}")
             files = q.get_files_by_unit(session, unit_id)
+            sub_dirs = build_file_subdir_groups([f.path for f in files], u.path)
             return {
                 "unit_id": unit_id,
                 "unit_name": u.name,
                 "file_count": len(files),
+                "sub_dirs": sub_dirs,
                 "files": [
                     {
                         "id": f.id,
@@ -163,6 +303,7 @@ def get_unit_files(unit_id: int):
                         "media_type": f.media_type,
                         "size_bytes": f.size_bytes,
                         "duration_ms": f.duration_ms,
+                        "sub_dir": compute_file_sub_dir(f.path, u.path),
                         "created_at": f.indexed_at.isoformat() if f.indexed_at else None,
                     }
                     for f in files

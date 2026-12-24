@@ -5,6 +5,7 @@
 
 import io
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -56,6 +57,14 @@ def _get_thumb_gen(
 
 # 缩略图 HTTP 缓存头：封面变更后手机端能较快更新
 _THUMB_HEADERS = {"Cache-Control": "private, max-age=86400"}
+
+# 开放式 Range 请求（如浏览器播视频发的 `Range: bytes=0-`）单次分片上限：
+# Starlette 的 FileResponse 对 `bytes=0-` 会一次 open_file 并持续流式发送到 EOF；
+# 客户端缓冲暂停时 TCP 背压会让文件句柄在 Windows 上长时间挂起，导致删除文件/文件夹
+# 报 WinError 32 / OLE error 0x80270028。按 2MB 分片返回标准 206 后立即关闭句柄，
+# 浏览器会自动无缝续发下一段 Range，既不锁文件也不浪费带宽。
+_OPEN_RANGE_RE = re.compile(r"^\s*bytes=(\d+)-\s*$", re.IGNORECASE)
+_OPEN_RANGE_CHUNK_BYTES = 2 * 1024 * 1024
 
 # 视频/图片流路径短 TTL 缓存：iOS Safari 播视频发几十次 Range 请求时免重复开 SQLite 会话
 _STREAM_CACHE_TTL = 15.0
@@ -309,7 +318,7 @@ def get_file_thumbnail(file_id: int, request: Request):
 
 
 @router.get("/{file_id}/stream")
-def stream_file(file_id: int):
+def stream_file(file_id: int, request: Request):
     """流式传输原始媒体文件（支持 Range 请求头）。"""
     cached = _get_cached_stream_meta(file_id)
     if cached is not None and cached[0].is_file():
@@ -354,6 +363,37 @@ def stream_file(file_id: int):
         except Exception as e:
             logger.error(f"HEIC 转换失败 {path}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail="内部服务器错误")
+    # 大文件开放式 Range（`bytes=start-`）：按 2MB 分片读取后立即关闭文件句柄，
+    # 防止 Windows 下视频流暂停/残留连接长期占用文件导致无法删除。
+    range_header = request.headers.get("range", "")
+    m_open = _OPEN_RANGE_RE.match(range_header) if range_header else None
+    if m_open:
+        try:
+            file_size = path.stat().st_size
+            start = int(m_open.group(1))
+        except OSError:
+            file_size = 0
+            start = -1
+        if 0 <= start < file_size and (file_size - start) > _OPEN_RANGE_CHUNK_BYTES:
+            end = min(start + _OPEN_RANGE_CHUNK_BYTES - 1, file_size - 1)
+            length = end - start + 1
+            with path.open("rb") as fp:
+                fp.seek(start)
+                chunk = fp.read(length)
+            actual_end = start + len(chunk) - 1
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type=media_type,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{actual_end}/{file_size}",
+                    "Content-Length": str(len(chunk)),
+                    "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
+                    "Cache-Control": "private, max-age=3600",
+                },
+            )
+
     # 媒体流必须 inline：Starlette 的 FileResponse 传 filename 默认发
     # `Content-Disposition: attachment`，iOS Safari 等会把它当下载而不是播放。
     return FileResponse(str(path), media_type=media_type,

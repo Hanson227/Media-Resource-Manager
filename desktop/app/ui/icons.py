@@ -174,6 +174,47 @@ def _draw(name: str, painter: QPainter, color: str, scale: float, size: int) -> 
             r = 8 if i % 2 == 0 else 3.6
             points.append(pt(12 + math.cos(a) * r, 12 + math.sin(a) * r))
         painter.drawPolygon(QPolygonF(points))
+    elif name == "star_filled":
+        import math
+        points = []
+        for i in range(10):
+            a = math.radians(-90 + i * 36)
+            r = 8.2 if i % 2 == 0 else 3.8
+            points.append(pt(12 + math.cos(a) * r, 12 + math.sin(a) * r))
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(QPolygonF(points))
+    elif name == "folder_filled":
+        path = QPainterPath()
+        path.moveTo(3.5 * p, 7.5 * p)
+        path.lineTo(9.5 * p, 7.5 * p)
+        path.lineTo(11.5 * p, 9.8 * p)
+        path.lineTo(20.5 * p, 9.8 * p)
+        path.lineTo(20.5 * p, 18 * p)
+        path.lineTo(3.5 * p, 18 * p)
+        path.closeSubpath()
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPath(path)
+    elif name == "sun":
+        import math
+        painter.drawEllipse(QRectF(7.8 * p, 7.8 * p, 8.4 * p, 8.4 * p))
+        for i in range(8):
+            a = math.radians(i * 45)
+            painter.drawLine(
+                pt(12 + math.cos(a) * 6.5, 12 + math.sin(a) * 6.5),
+                pt(12 + math.cos(a) * 9.3, 12 + math.sin(a) * 9.3),
+            )
+    elif name == "moon":
+        path = QPainterPath()
+        path.addEllipse(QRectF(5 * p, 4.5 * p, 14 * p, 14 * p))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(10 * p, 3.2 * p, 12 * p, 12 * p))
+        painter.drawPath(path.subtracted(cut))
+    elif name == "monitor":
+        painter.drawRoundedRect(QRectF(3.5 * p, 5 * p, 17 * p, 11.5 * p), 2 * p, 2 * p)
+        painter.drawLine(pt(12, 16.5), pt(12, 19.5))
+        painter.drawLine(pt(8.5, 19.5), pt(15.5, 19.5))
     elif name == "scan":
         painter.drawRoundedRect(QRectF(3.5 * p, 4.5 * p, 12 * p, 15 * p), 1.5 * p, 1.5 * p)
         painter.drawEllipse(QRectF(10 * p, 9 * p, 7 * p, 7 * p))
@@ -196,19 +237,15 @@ def _render(name: str, color: str, size: int) -> QPixmap:
     return pm
 
 
-def icon(name: str, color: str = theme.SUBTEXT_1, size: int = 22) -> QIcon:
-    """返回一枚自绘线性图标。
-
-    除了常规灰色版本，还会挂一张「选中态」pixmap（QIcon.State.On）。
-    QToolButton 勾选后自动取这张——否则选中的入口图标仍是灰的，
-    压在琥珀底上看不清。
-    """
-    result = QIcon(_render(name, color, size))
-    if color != theme.ACCENT:
+def icon(name: str, color: str | None = None, size: int = 22) -> QIcon:
+    """返回一枚自绘线性图标（选中态自动使用当前主题强调色）。"""
+    resolved = color if color is not None else theme.SUBTEXT_1
+    result = QIcon(_render(name, resolved, size))
+    if resolved != theme.ACCENT:
         result.addPixmap(_render(name, theme.ACCENT, size), QIcon.Mode.Normal, QIcon.State.On)
     return result
 
 
-def gear_icon(color: str = theme.SUBTEXT_1, size: int = 22) -> QIcon:
+def gear_icon(color: str | None = None, size: int = 22) -> QIcon:
     """兼容旧调用：设置齿轮图标。"""
     return icon("settings", color, size)

@@ -20,8 +20,9 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, relationship
 
 from app.utils.constants import (
-    EvidenceKind, ExcludeReason, MatchLevel, MatchType, MediaType, MessageType,
-    ResolutionStatus, ScanStatus, UnitStatus, WhitelistMatchType,
+    EvidenceKind, ExcludeReason, FolderRuleType, MatchLevel, MatchType,
+    MediaType, MessageType, ResolutionStatus, ScanStatus, UnitStatus,
+    WhitelistMatchType,
 )
 
 
@@ -100,6 +101,9 @@ class ResourceUnit(Base):
 
     is_manual = Column(Boolean, nullable=False, default=False)
     """是否由用户手动创建（标记为资源单元）。"""
+
+    is_loose = Column(Boolean, nullable=False, default=False)
+    """是否为本层直连散落文件单元（删除时严禁删目录，只删名下文件）。"""
 
     is_starred = Column(Boolean, nullable=False, default=False)
     """用户星标标记，界面显示 ⭐ 图标。"""
@@ -617,3 +621,37 @@ class FileTagMapping(Base):
 
     def __repr__(self) -> str:
         return f"<FileTagMapping file_id={self.file_id} tag_id={self.tag_id}>"
+
+
+# ============================================================
+# 13. 人工目录识别规则表
+# ============================================================
+class FolderRule(Base):
+    """用户对指定目录设置的识别规则（跨重扫持久化覆盖自动判定）。"""
+
+    __tablename__ = "folder_rules"
+    __table_args__ = (
+        Index("ix_folder_rules_path", "path"),
+        CheckConstraint(
+            f"rule_type IN ({_enum_in(FolderRuleType)})",
+            name="ck_folder_rules_type",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    """自增主键。"""
+
+    path = Column(String(2048), nullable=False, unique=True)
+    """目标目录的规范化绝对路径。"""
+
+    rule_type = Column(String(24), nullable=False)
+    """规则类型：force_unit / force_container。"""
+
+    note = Column(String(256), nullable=True)
+    """用户备注。"""
+
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self) -> str:
+        return f"<FolderRule id={self.id} path='{self.path}' type='{self.rule_type}'>"

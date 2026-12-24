@@ -24,6 +24,7 @@ HTTP API 早期只删数据库记录、磁盘文件原样留在原地（重扫�
 
 import logging
 import shutil
+import time
 from pathlib import Path
 from typing import Optional, Union
 
@@ -46,6 +47,32 @@ MODE_PATTERN = "^(" + "|".join(DELETE_MODES) + ")$"
 OFFLINE_REASON = "未连接"
 """磁盘不可用时错误原因里的关键词（客户端据此提示"先连接磁盘"，
 而不是弹出"永久删除"选项 —— 盘都没连，永久删除同样做不到）。"""
+
+IN_USE_REASON = "正在被占用"
+"""文件/文件夹正被其他程序或播放/转码任务占用时的关键词（客户端据此提示关闭占用后重试，
+而不是误导用户点击"永久删除"）。"""
+
+# Windows 共享冲突错误码：
+# - 32 (ERROR_SHARING_VIOLATION): 另一个程序正在使用此文件
+# - 33 (ERROR_LOCK_VIOLATION): 文件锁冲突
+# - -2144927704 (0x80270028 / COPYENGINE_E_SHARING_VIOLATION_SRC): IFileOperation / send2trash 源占用
+_IN_USE_WINERRORS = (32, 33, -2144927704)
+_IN_USE_RETRY_DELAYS = (0.25, 0.5)
+
+
+def is_in_use_error(exc: BaseException) -> bool:
+    """判断异常是否为 Windows 文件/目录被占用导致的共享冲突。"""
+    winerr = getattr(exc, "winerror", None)
+    if winerr in _IN_USE_WINERRORS:
+        return True
+    msg = str(exc)
+    return (
+        "0x80270028" in msg
+        or "-2144927704" in msg
+        or "WinError 32" in msg
+        or "WinError 33" in msg
+        or "另一个程序正在使用此文件" in msg
+    )
 
 
 def volume_label(target: Union[str, Path]) -> str:
@@ -97,15 +124,28 @@ def move_to_trash(path: Union[str, Path]) -> tuple[bool, str]:
         logger.error("send2trash 未安装，拒绝直接删除: %s", target)
         return False, "send2trash 未安装，无法安全删除（请执行 pip install send2trash）"
 
-    try:
-        send2trash.send2trash(str(target))
-        return True, "已移至回收站"
-    except Exception as e:
-        # 网络路径（UNC / 映射盘）与部分外置卷无法进回收站，需人工处理；
-        # 直接 unlink 会造成不可恢复的数据丢失，因此这里只报错、不降级
-        # （客户端可据此让用户显式选择 mode=delete）。
-        logger.error("移至回收站失败 %s: %s", target, e)
-        return False, f"无法移至回收站: {e}"
+    last_err: Optional[Exception] = None
+    for attempt in range(len(_IN_USE_RETRY_DELAYS) + 1):
+        try:
+            send2trash.send2trash(str(target))
+            return True, "已移至回收站"
+        except Exception as e:
+            last_err = e
+            if is_in_use_error(e) and attempt < len(_IN_USE_RETRY_DELAYS):
+                time.sleep(_IN_USE_RETRY_DELAYS[attempt])
+                continue
+            break
+
+    # 网络路径（UNC / 映射盘）与部分外置卷无法进回收站，需人工处理；
+    # 直接 unlink 会造成不可恢复的数据丢失，因此这里只报错、不降级
+    # （客户端可据此让用户显式选择 mode=delete）。
+    logger.error("移至回收站失败 %s: %s", target, last_err)
+    if last_err is not None and is_in_use_error(last_err):
+        return False, (
+            f"文件{IN_USE_REASON}，请先关闭正在播放/预览或占用该文件的程序后重试"
+            f"（{last_err}）"
+        )
+    return False, f"无法移至回收站: {last_err}"
 
 
 def move_to_delete(path: Union[str, Path]) -> tuple[bool, str]:
@@ -118,15 +158,28 @@ def move_to_delete(path: Union[str, Path]) -> tuple[bool, str]:
     if not target.exists():
         return _missing_path_result(target)
 
-    try:
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
-        return True, "已永久删除（不可恢复）"
-    except Exception as e:
-        logger.error("永久删除失败 %s: %s", target, e)
-        return False, f"永久删除失败: {e}"
+    last_err: Optional[Exception] = None
+    for attempt in range(len(_IN_USE_RETRY_DELAYS) + 1):
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            return True, "已永久删除（不可恢复）"
+        except Exception as e:
+            last_err = e
+            if is_in_use_error(e) and attempt < len(_IN_USE_RETRY_DELAYS):
+                time.sleep(_IN_USE_RETRY_DELAYS[attempt])
+                continue
+            break
+
+    logger.error("永久删除失败 %s: %s", target, last_err)
+    if last_err is not None and is_in_use_error(last_err):
+        return False, (
+            f"文件{IN_USE_REASON}，请先关闭正在播放/预览或占用该文件的程序后重试"
+            f"（{last_err}）"
+        )
+    return False, f"永久删除失败: {last_err}"
 
 
 def apply_mode(path: Optional[str], mode: str) -> tuple[bool, str]:

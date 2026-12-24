@@ -1548,10 +1548,11 @@ def test_scanner_nested_promotion():
               ".thumbnails" not in unit_names)
         check("零散根文件归入根单元",
               any(u.name == str(tmp.name) for u in result.units))
-        check("单文件叶子单元被跳过",
-              "散落文件夹" not in unit_names)
-        check("日期容器被跳过（仅有零散文件+子场景）",
-              "4.10" not in unit_names)
+        check("单文件叶子单元保留（不再跳过）",
+              "散落文件夹" in unit_names)
+        loose_410 = next((u for u in result.units if u.name == "4.10"), None)
+        check("混合目录直连文件生成 is_loose 散落单元",
+              loose_410 is not None and loose_410.is_loose and loose_410.file_count == 2)
         check("容器内的场景文件夹独立存在",
               "江苏嫩妹" in unit_names and "粉红骚货" in unit_names)
     finally:
@@ -1579,7 +1580,8 @@ def test_scanner_no_file_loss():
         for i in range(5):
             Image.new("RGB", (16, 16), (0, 200, 0)).save(parent / "Child" / f"p{i}.jpg")
 
-        # ② 容器只有 1 个直连文件 + 两个独立子单元，且没有上级单元
+        # ② 容器只有 1 个直连文件 + 两个独立子单元（CD1/CD2 为语义分桶，自动合并为整单元不丢文件；
+        #    另外验证非分桶兄弟 Episode_A/Episode_B 保持独立且主目录直连成散落单元）
         show = tmp / "case2" / "Show"
         (show / "CD1").mkdir(parents=True, exist_ok=True)
         (show / "CD2").mkdir(parents=True, exist_ok=True)
@@ -1587,6 +1589,14 @@ def test_scanner_no_file_loss():
         for i in range(2):
             Image.new("RGB", (16, 16), (0, 0, 255)).save(show / "CD1" / f"a{i}.jpg")
             Image.new("RGB", (16, 16), (255, 255, 0)).save(show / "CD2" / f"b{i}.jpg")
+
+        show_ind = tmp / "case3" / "Mix"
+        (show_ind / "Episode_A").mkdir(parents=True, exist_ok=True)
+        (show_ind / "Episode_B").mkdir(parents=True, exist_ok=True)
+        (show_ind / "trailer.mp4").write_bytes(b"fake video")
+        for i in range(2):
+            Image.new("RGB", (16, 16), (0, 0, 255)).save(show_ind / "Episode_A" / f"a{i}.jpg")
+            Image.new("RGB", (16, 16), (255, 255, 0)).save(show_ind / "Episode_B" / f"b{i}.jpg")
 
         scanner = MediaScanner(
             extensions=frozenset({".jpg", ".mp4"}),
@@ -1598,8 +1608,14 @@ def test_scanner_no_file_loss():
 
         r2 = scanner.scan_root(tmp / "case2")
         check("② 容器直连文件未被丢弃", r2.total_files == 5)
-        check("② 两个子单元仍独立",
-              {u.path.name for u in r2.units} >= {"CD1", "CD2"})
+        check("② 分桶子目录 CD1/CD2 合并回 Show",
+              len(r2.units) == 1 and r2.units[0].name == "Show" and r2.units[0].file_count == 5)
+
+        r3 = scanner.scan_root(tmp / "case3")
+        check("③ 混合目录直连文件与非分桶子目录零丢失", r3.total_files == 5)
+        check("③ 非分桶子单元保持独立且 Mix 为散落单元",
+              {"Mix", "Episode_A", "Episode_B"} == {u.path.name for u in r3.units}
+              and any(u.name == "Mix" and u.is_loose and u.file_count == 1 for u in r3.units))
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
@@ -4170,6 +4186,7 @@ def test_status_bar_cancel_button_not_squashed():
     if QApplication.instance() is None:
         QApplication([])
 
+    from app.ui import theme
     from app.ui.widgets.status_bar import MainStatusBar
 
     root = Path(__file__).parent.parent
@@ -4179,7 +4196,7 @@ def test_status_bar_cancel_button_not_squashed():
     app = QApplication.instance()
     old_qss = app.styleSheet()
     try:
-        app.setStyleSheet(qss_path.read_text(encoding="utf-8"))
+        app.setStyleSheet(theme.build_stylesheet())
 
         bar = MainStatusBar(AppConfig())
         btn = bar._cancel_btn
@@ -5061,11 +5078,10 @@ def test_thumbnail_endpoint_validates_cache_owner():
         # 模拟"上一个库留下的缓存"：同样的 file_id，但缓存内容来自旧图
         generator = ThumbnailGenerator(max_size=64)
         generator.generate(old_src, cache_dir, file_id=fid)
-        stale = cache_dir / f"{fid}_thumb.jpg"
+        stale = generator.get_thumbnail_path(fid, cache_dir)
+        stale_meta = stale.with_name(stale.name + ".meta")
         check("已构造出旧库残留缓存", stale.is_file())
-        meta = _json.loads(
-            (cache_dir / f"{fid}_thumb.jpg.meta").read_text(encoding="utf-8")
-        )
+        meta = _json.loads(stale_meta.read_text(encoding="utf-8"))
         check("残留缓存的 meta 指向旧图（正是要识别的情形）",
               meta.get("source_path") == str(old_src))
 
@@ -5081,9 +5097,7 @@ def test_thumbnail_endpoint_validates_cache_owner():
             check(f"返回的是新库文件（蓝）而非残留缓存（红）：RGB=({r},{g},{b})",
                   b > r)
             # 校验失败应触发重新生成并覆盖残留，缓存自此与新文件一致
-            new_meta = _json.loads(
-                (cache_dir / f"{fid}_thumb.jpg.meta").read_text(encoding="utf-8")
-            )
+            new_meta = _json.loads(stale_meta.read_text(encoding="utf-8"))
             check("残留缓存已被重新生成覆盖（meta 指向新图）",
                   new_meta.get("source_path") == str(new_src))
 
@@ -5156,14 +5170,15 @@ def test_thumbnail_config_respected():
             img = Image.open(_io.BytesIO(resp.content))
             check(f"缩略图边长 ≤ 配置的 64px（实际 {img.size}）",
                   max(img.size) <= 64)
-            check("缩略图写入配置的缓存目录",
-                  (cache_dir / f"{fid}_thumb.jpg").is_file())
+            thumb_path = ThumbnailGenerator(max_size=64).get_thumbnail_path(fid, cache_dir)
+            check("缩略图写入配置的缓存目录（分桶）",
+                  thumb_path.is_file())
 
         # 失效接口必须打到配置目录（而非硬编码 data/.thumbnails）
         configure_thumbnail_cache_dir(cache_dir)
         CleanupService.invalidate_thumbnail(fid)
         check("invalidate_thumbnail 清理配置目录中的缓存",
-              not (cache_dir / f"{fid}_thumb.jpg").exists())
+              not thumb_path.exists())
     finally:
         configure_thumbnail_cache_dir(None)
         import shutil
@@ -8642,9 +8657,10 @@ def test_desktop_navigation_rail():
         # 图标/文字各自靠左（用户实测"完全不对齐"）。这里直接量宽度兜住回归。
         widths = [b.width() for b in window._nav_rail._buttons]
         check("主窗口导航入口同宽对齐",
-              len(set(widths)) == 1 and widths[0] >= 70)
-        check("导航底部消息按钮与入口同宽",
-              window._msg_btn.width() == widths[0])
+              len(set(widths)) == 1 and widths[0] >= 52)
+        check("导航底部主题按钮与入口同宽",
+              window._theme_btn.width() == widths[0])
+        check("顶部传统菜单栏已移除", window.menuBar().isHidden() and not window.menuBar().actions())
         check("主窗口导航栏 5 个入口", window._nav_rail.count() == 5)
         check("主窗口页面栈 5 页", window._pages.count() == 5)
         check("默认落在单元页", window._pages.currentIndex() == 1)
@@ -8800,9 +8816,8 @@ def test_thumbnail_meta_params_and_grid_cache():
 
         gen64 = ThumbnailGenerator(max_size=64, quality=70)
         info1 = gen64.generate(src, cache_dir, file_id=5001)
-        meta1 = _json.loads(
-            (cache_dir / "5001_thumb.jpg.meta").read_text(encoding="utf-8")
-        )
+        meta_path = gen64.get_thumbnail_path(5001, cache_dir).with_name("5001_thumb.jpg.meta")
+        meta1 = _json.loads(meta_path.read_text(encoding="utf-8"))
         check("缩略图 .meta 记录 max_size=64 和 quality=70",
               meta1.get("max_size") == 64 and meta1.get("quality") == 70)
         check("同参数命中缓存", gen64.valid_cache_path(5001, cache_dir, src) is not None)
@@ -8818,7 +8833,6 @@ def test_thumbnail_meta_params_and_grid_cache():
               gen_q92.valid_cache_path(5001, cache_dir, src) is None)
 
         # 模拟老版本 .meta 缺失 max_size/quality 字段
-        meta_path = cache_dir / "5001_thumb.jpg.meta"
         old_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
         old_meta.pop("max_size", None)
         old_meta.pop("quality", None)
@@ -9477,6 +9491,669 @@ def test_face_first_cover_and_video_thumbnail():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_scanner_smart_bucketing_and_rules():
+    """Phase 1: 智能分桶归并、单文件叶子、散落非递归、数据根自排除与人工规则。"""
+    section("测试 P1.1: 智能分桶归并 + 人工规则 + 自排除")
+    import tempfile
+    import shutil
+    from app.core.scanner import MediaScanner, is_semantic_bucket_name, are_paired_parts
+
+    check("语义分桶识别 P/V/SP/YT/生活照/全景", all([
+        is_semantic_bucket_name("P"), is_semantic_bucket_name("V"),
+        is_semantic_bucket_name("SP"), is_semantic_bucket_name("YT"),
+        is_semantic_bucket_name("生活照"), is_semantic_bucket_name("私密照片"),
+        is_semantic_bucket_name("口+女上"), is_semantic_bucket_name("Telegram-12345"),
+        not is_semantic_bucket_name("1"), not is_semantic_bucket_name("2"),
+        not is_semantic_bucket_name("琳琳"),
+    ]))
+    check("成对分卷识别 (上)/(下) 与 (1)/(2)", all([
+        are_paired_parts(["私房圈 《学妹与青花瓷(上)》", "私房圈 《学妹与青花瓷(下)》"]),
+        are_paired_parts(["yule888 (1)", "yule888 (2)"]),
+        not are_paired_parts(["1", "2"]),
+        not are_paired_parts(["part1", "part2"], parent_name="精选3位合集"),
+    ]))
+
+    tmp = Path(tempfile.mkdtemp(prefix="p1_scan_"))
+    try:
+        def _img(p: Path):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 8), (120, 140, 160)).save(p)
+
+        _img(tmp / "root_loose.jpg")
+        _img(tmp / "单文件作品" / "only.jpg")
+
+        u_multi = tmp / "7.7" / "舞者"
+        _img(u_multi / "main.jpg")
+        _img(u_multi / "photo" / "生活照" / "a.jpg")
+        _img(u_multi / "photo" / "私密照片" / "b.jpg")
+        _img(u_multi / "Telegram-999" / "c.jpg")
+
+        _img(tmp / "秦嘉倪" / "P" / "p1.jpg")
+        _img(tmp / "秦嘉倪" / "V" / "v1.jpg")
+        _img(tmp / "公主裙" / "私房作品 《青花瓷(上)》" / "u1.jpg")
+        _img(tmp / "公主裙" / "私房作品 《青花瓷(下)》" / "u2.jpg")
+
+        _img(tmp / "网调" / "1" / "a.jpg")
+        _img(tmp / "网调" / "2" / "b.jpg")
+
+        _img(tmp / "图片" / "琳琳" / "l1.jpg")
+        _img(tmp / "图片" / "合集壳" / "子A" / "x.jpg")
+        _img(tmp / "图片" / "合集壳" / "子B" / "y.jpg")
+
+        (tmp / "Date").mkdir(parents=True, exist_ok=True)
+        (tmp / "Date" / ".media_manager_data.json").write_text("{}", encoding="utf-8")
+        _img(tmp / "Date" / "data" / "transcode_cache" / "cache.jpg")
+        _img(tmp / "other" / "transcode_cache" / "tc.jpg")
+
+        exts = frozenset({".jpg", ".mp4", ".rmvb", ".avif"})
+        scanner = MediaScanner(extensions=exts, exclude_patterns=frozenset())
+        res = scanner.scan_root(tmp)
+        by_path = {u.path.resolve(): u for u in res.units}
+
+        check("数据根与 transcode_cache 被跳过",
+              not any("Date" in str(u.path) or "transcode_cache" in str(u.path) for u in res.units))
+        root_u = by_path.get(tmp.resolve())
+        check("根目录散落文件仅包含直连 1 个文件（不吞并单文件叶子）",
+              root_u is not None and root_u.is_loose and root_u.file_count == 1)
+        check("单文件叶子独立成单元", (tmp / "单文件作品").resolve() in by_path)
+        check("舞者 4 合 1",
+              u_multi.resolve() in by_path and by_path[u_multi.resolve()].file_count == 4)
+        check("秦嘉倪 P/V 归并",
+              (tmp / "秦嘉倪").resolve() in by_path and by_path[(tmp / "秦嘉倪").resolve()].file_count == 2)
+        check("公主裙 (上)/(下) 分卷归并",
+              (tmp / "公主裙").resolve() in by_path and by_path[(tmp / "公主裙").resolve()].file_count == 2)
+        check("纯数字 1/2 不误合",
+              (tmp / "网调" / "1").resolve() in by_path and (tmp / "网调" / "2").resolve() in by_path)
+        check("图片/琳琳 不误提升为 图片",
+              (tmp / "图片" / "琳琳").resolve() in by_path and (tmp / "图片").resolve() not in by_path)
+
+        r_override = MediaScanner(
+            extensions=exts, exclude_patterns=frozenset(),
+            folder_rules={
+                tmp / "网调": "force_unit",
+                tmp / "秦嘉倪": "force_container",
+            },
+        ).scan_root(tmp)
+        ov_paths = {u.path.resolve() for u in r_override.units}
+        check("force_unit 强制合并 网调", (tmp / "网调").resolve() in ov_paths
+              and (tmp / "网调" / "1").resolve() not in ov_paths)
+        check("force_container 强制拆分 秦嘉倪",
+              (tmp / "秦嘉倪" / "P").resolve() in ov_paths
+              and (tmp / "秦嘉倪" / "V").resolve() in ov_paths)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_tree_builder_single_chain_collapse():
+    """Phase 1: 多级树构建 + 单链套娃折叠（含规则锚定不误折叠）。"""
+    section("测试 P1.2: tree_builder 单链折叠与子目录分组")
+    from app.core.tree_builder import (
+        UnitSummary, build_file_subdir_groups, build_library_trees,
+    )
+
+    roots = [{"id": 1, "path": r"E:\Lib", "name": "Lib"}]
+    units = [
+        UnitSummary(id=1, name="U1", path=r"E:\Lib\9.17XM.7z\9.17XM\XXMM\U1",
+                    file_count=5, total_size=500, library_root_id=1),
+        UnitSummary(id=2, name="U2", path=r"E:\Lib\9.17XM.7z\9.17XM\XXMM\U2",
+                    file_count=3, total_size=300, library_root_id=1),
+        UnitSummary(id=3, name="L1", path=r"E:\Lib\A\B\C\L1",
+                    file_count=2, total_size=200, library_root_id=1),
+        UnitSummary(id=4, name="L2", path=r"E:\Lib\A\B\C\L2",
+                    file_count=2, total_size=200, library_root_id=1),
+    ]
+    trees = build_library_trees(roots, units, {r"E:\Lib\A\B": "force_container"})
+    cats = {c.display_name: c for c in trees[0].categories}
+    check("单链套娃 9.17XM.7z / 9.17XM / XXMM 折叠为单节点",
+          "9.17XM.7z / 9.17XM / XXMM" in cats
+          and cats["9.17XM.7z / 9.17XM / XXMM"].unit_count == 2)
+    check("带规则锚点的中间层不被下层合并（A 折入锚点 B，C 仍独立）",
+          "A / B" in cats and cats["A / B"].rule_type == "force_container"
+          and len(cats["A / B"].categories) == 1
+          and cats["A / B"].categories[0].display_name == "C")
+
+    groups = build_file_subdir_groups(
+        [r"E:\Lib\U\a.jpg", r"E:\Lib\U\P\p1.jpg", r"E:\Lib\U\P\p2.jpg", r"E:\Lib\U\photo\生活照\x.jpg"],
+        r"E:\Lib\U",
+    )
+    check("子目录分组按 本目录 首位 + 计数正确",
+          [(g["label"], g["count"]) for g in groups] == [("本目录", 1), ("P", 2), ("photo/生活照", 1)])
+
+
+def test_migration_v9_to_v10_and_loose_delete_safety():
+    """Phase 1: v9→v10 迁移幂等 + 散落单元安全删除（绝不删目录） + 归并继承星标/封面。"""
+    section("测试 P1.3: v9→v10 迁移 + 散落安全删除 + 归并继承")
+    import tempfile
+    import shutil
+    from sqlalchemy import create_engine, inspect, text
+    from app.db.migrations import _migrate_v9_to_v10
+    from app.services import scan_service, unit_service
+
+    tmp = Path(tempfile.mkdtemp(prefix="p1_mig_"))
+    try:
+        old_db = tmp / "v9.db"
+        eng = create_engine(f"sqlite:///{old_db}")
+        with eng.connect() as conn:
+            conn.execute(text(
+                "CREATE TABLE resource_units (id INTEGER PRIMARY KEY, path TEXT UNIQUE, name TEXT)"
+            ))
+            conn.commit()
+        _migrate_v9_to_v10(eng)
+        _migrate_v9_to_v10(eng)
+        insp = inspect(eng)
+        cols = [c["name"] for c in insp.get_columns("resource_units")]
+        check("v9→v10 添加 resource_units.is_loose 列", "is_loose" in cols)
+        check("v9→v10 创建 folder_rules 表", "folder_rules" in insp.get_table_names())
+        eng.dispose()
+
+        mix_root = tmp / "mix_root"
+        loose_file = mix_root / "loose.jpg"
+        child_file = mix_root / "SubUnit" / "keep.jpg"
+        mix_root.mkdir(parents=True)
+        child_file.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(loose_file)
+        Image.new("RGB", (8, 8), (40, 50, 60)).save(child_file)
+
+        cfg = AppConfig().with_updates(
+            media_extensions=frozenset({".jpg"}),
+            thumbnail_cache_dir=tmp / "thumbs",
+        )
+        scan_service.run_scan(cfg, mix_root, enforce_root_guard=False)
+        with DatabaseManager.session() as session:
+            loose_u = q.get_unit_by_path(session, str(mix_root))
+            sub_u = q.get_unit_by_path(session, str(child_file.parent))
+            loose_id = loose_u.id if loose_u else None
+            check("扫描生成散落单元与子单元", loose_u is not None and loose_u.is_loose and sub_u is not None)
+
+        del_res = unit_service.delete_unit(loose_id, mode="delete", config=cfg)
+        check("删除散落单元成功且只删散文件", del_res.ok and del_res.changed.get("files_only") is True)
+        check("散落文件已删除", not loose_file.exists())
+        check("父目录和子单元文件完好无损", mix_root.is_dir() and child_file.exists())
+
+        merge_root = tmp / "merge_root"
+        p_dir = merge_root / "ModelA"
+        pv_p = p_dir / "P"
+        pv_v = p_dir / "V"
+        pv_p.mkdir(parents=True)
+        pv_v.mkdir(parents=True)
+        img_p = pv_p / "1.jpg"
+        img_v = pv_v / "2.jpg"
+        Image.new("RGB", (8, 8), (200, 10, 10)).save(img_p)
+        Image.new("RGB", (8, 8), (10, 200, 10)).save(img_v)
+
+        with DatabaseManager.session() as session:
+            r_obj = q.add_library_root(session, str(merge_root))
+            u_old = q.create_unit(session, str(pv_p), "P", r_obj.id, file_count=1, total_size=10)
+            u_old.is_starred = True
+            u_old.cover_path = str(img_p)
+            q.insert_media_file(session, path=str(img_p), filename="1.jpg", extension=".jpg",
+                                media_type="image", size_bytes=10, resource_unit_id=u_old.id)
+        scan_service.run_scan(cfg, merge_root, enforce_root_guard=False)
+        with DatabaseManager.session() as session:
+            parent_u = q.get_unit_by_path(session, str(p_dir))
+            check("归并后父单元继承星标与封面",
+                  parent_u is not None and parent_u.is_starred and parent_u.cover_path == str(img_p))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_thumbnail_sharding_backward_compat():
+    """Phase 1: 缩略图 256 分桶写入、旧平铺回退命中与成对清理。"""
+    section("测试 P1.4: 缩略图 256 分桶与旧缓存兼容")
+    import tempfile
+    import shutil
+    from app.core.thumbnail_generator import ThumbnailGenerator
+    from app.services.cleanup_service import CleanupService
+
+    tmp = Path(tempfile.mkdtemp(prefix="p1_thumb_"))
+    try:
+        cache_dir = tmp / "cache"
+        cache_dir.mkdir()
+        src = tmp / "pic.jpg"
+        Image.new("RGB", (64, 64), (100, 120, 140)).save(src)
+        gen = ThumbnailGenerator(max_size=32)
+
+        info = gen.generate(src, cache_dir, file_id=300)
+        expected_shard = f"{300 % 256:02x}"
+        check("新缩略图写入分桶目录",
+              info.thumbnail_path.parent.name == expected_shard and info.thumbnail_path.is_file())
+
+        legacy_img = cache_dir / "301_thumb.jpg"
+        legacy_img.write_bytes(info.thumbnail_path.read_bytes())
+        gen._write_cache_meta(legacy_img, src, max_size=32, quality=80)
+        check("旧平铺缓存向后兼容命中",
+              gen.valid_cache_path(301, cache_dir, src) == legacy_img)
+
+        CleanupService.remove_thumbnail(300, cache_dir)
+        CleanupService.remove_thumbnail(301, cache_dir)
+        check("分桶与平铺缩略图及 .meta 均已成对删除",
+              not info.thumbnail_path.exists()
+              and not info.thumbnail_path.with_name("300_thumb.jpg.meta").exists()
+              and not legacy_img.exists()
+              and not legacy_img.with_name("301_thumb.jpg.meta").exists())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_desktop_multilevel_tree_and_subdir_filter():
+    """Phase 1: 桌面端多级树模型、分类选中汇总与 SubdirFilterBar 信号。"""
+    section("测试 P1.5: 桌面多级树与子目录筛选胶囊")
+    from PySide6.QtWidgets import QApplication
+    from app.ui.left_panel.folder_tree import FolderTreeModel, FolderTreeView
+    from app.ui.widgets.subdir_filter import SubdirFilterBar
+    from app.ui.right_panel.thumbnail_grid import ThumbnailGridModel
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig()
+
+    with DatabaseManager.session() as session:
+        r = q.add_library_root(session, r"Z:\P1TreeTest")
+        u1 = q.create_unit(session, r"Z:\P1TreeTest\Cat1\Sub1\U1", "U1", r.id, file_count=2, total_size=100)
+        u2 = q.create_unit(session, r"Z:\P1TreeTest\Cat1\Sub1\U2", "U2", r.id, file_count=3, total_size=200)
+        u1_id, u2_id = u1.id, u2.id
+
+    model = FolderTreeModel(cfg)
+    model.refresh()
+    view = FolderTreeView(model)
+    root_node = next((rn for rn in model.get_roots() if rn.path == r"Z:\P1TreeTest"), None)
+    check("多级树构建出折叠分类节点 Cat1 / Sub1",
+          root_node is not None and len(root_node.children) == 1
+          and root_node.children[0].node_type == "category"
+          and root_node.children[0].name == "Cat1 / Sub1")
+    cat_idx = model.get_index_by_node(root_node.children[0])
+    check("点击分类节点汇总其下全部单元 ID",
+          set(model.get_selected_units(cat_idx)) == {u1_id, u2_id})
+    view.filter_by_name("U1")
+    check("递归搜索命中深层单元 U1", view.find_first_visible_unit() == u1_id)
+
+    bar = SubdirFilterBar()
+    captured = []
+    bar.subdir_filter_changed.connect(captured.append)
+    bar.set_subdirs([{"key": "", "label": "本目录", "count": 1}, {"key": "P", "label": "P", "count": 2}])
+    check("≥2 个分组时 SubdirFilterBar 自动显示", not bar.isHidden())
+    bar._chips[2].click()
+    check("点击子目录胶囊发射相对子目录键 'P'", captured == ["P"])
+
+    grid = ThumbnailGridModel(cfg)
+    grid.set_files([
+        {"id": 1, "filename": "a.jpg", "path": r"Z:\U\a.jpg", "media_type": "image", "size_bytes": 10},
+        {"id": 2, "filename": "b.jpg", "path": r"Z:\U\P\b.jpg", "media_type": "image", "size_bytes": 10},
+    ], unit_path=r"Z:\U")
+    grid.set_subdir_filter("P")
+    check("网格模型按 sub_dir='P' 精确过滤",
+          len(grid._files) == 1 and grid._files[0]["filename"] == "b.jpg")
+    _ = app
+
+
+def test_volume_present_and_desktop_transcode_settings():
+    """验证离线盘符标记（API + 桌面左树）与桌面设置对话框转码缓存上限读写。"""
+    section("测试: volume_present 离线标记 + 桌面转码缓存设置")
+    import tempfile
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from app.api.server import create_app
+    from app.ui.dialogs.settings import SettingsDialog
+    from app.ui.left_panel.folder_tree import FolderTreeModel
+
+    app = QApplication.instance() or QApplication([])
+    offline_root_path = r"Q:\OfflineDiskRoot" if os.name == "nt" else "/nonexistent_offline_vol/root"
+    offline_unit_path = str(Path(offline_root_path) / "离线单元")
+    with DatabaseManager.session() as session:
+        off_root = q.add_library_root(session, offline_root_path)
+        off_unit = q.create_unit(
+            session, path=offline_unit_path, name="离线单元",
+            library_root_id=off_root.id, file_count=1, total_size=123,
+        )
+        off_root_id = off_root.id
+        off_unit_id = off_unit.id
+
+    def _fake_vol(path):
+        s = str(path).lower()
+        return not s.startswith("q:") and "nonexistent_offline_vol" not in s
+
+    try:
+        client = TestClient(create_app(AppConfig()))
+        with patch("app.api.routes.units.volume_available", side_effect=_fake_vol):
+            r_units = client.get("/api/units")
+            check("GET /api/units 200", r_units.status_code == 200)
+            hit = next((u for u in r_units.json()["units"] if u["id"] == off_unit_id), None)
+            check("离线盘单元 volume_present=False", hit is not None and hit.get("volume_present") is False)
+
+            r_tree = client.get("/api/units/tree")
+            check("GET /api/units/tree 200", r_tree.status_code == 200)
+            root_item = next((r for r in r_tree.json()["roots"] if r["id"] == off_root_id), None)
+            check("离线盘根树节点 volume_present=False",
+                  root_item is not None and root_item.get("volume_present") is False)
+
+        model = FolderTreeModel(AppConfig())
+        with patch("app.services.file_ops.volume_available", side_effect=_fake_vol):
+            model.refresh()
+        off_node = model.get_node_by_unit_id(off_unit_id)
+        check("桌面树节点携带 volume_present=False",
+              off_node is not None and off_node.volume_present is False)
+        if off_node is not None:
+            idx = model.get_index_by_node(off_node)
+            disp = model.data(idx, Qt.ItemDataRole.DisplayRole) or ""
+            check("桌面树离线单元显示 [离线] 标记", "[离线]" in disp)
+
+        with tempfile.TemporaryDirectory(prefix="media_dlg_tc_") as tmp_dir:
+            cfg = AppConfig().with_updates(
+                thumbnail_cache_dir=Path(tmp_dir) / ".thumbnails",
+                transcode_cache_max_gb=7.5,
+            )
+            dlg = SettingsDialog(cfg)
+            check("SettingsDialog 加载 transcode_cache_max_gb=7.5",
+                  abs(dlg._transcode_cache_max_spin.value() - 7.5) < 1e-6)
+            saved_holder = []
+            dlg.settings_saved.connect(lambda c: saved_holder.append(c))
+            dlg._transcode_cache_max_spin.setValue(12.0)
+            dlg._on_save()
+            check("SettingsDialog 保存 transcode_cache_max_gb=12.0",
+                  bool(saved_holder) and abs(saved_holder[0].transcode_cache_max_gb - 12.0) < 1e-6)
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
+    finally:
+        with DatabaseManager.session() as session:
+            from app.db.models import MediaLibraryRoot, ResourceUnit
+            session.query(ResourceUnit).filter(ResourceUnit.id == off_unit_id).delete()
+            session.query(MediaLibraryRoot).filter(MediaLibraryRoot.id == off_root_id).delete()
+    _ = app
+
+
+def test_delete_in_use_retry_and_open_range_chunk():
+    """验证文件占用错误识别/重试、开放式 Range 分片上限与删除前取消转码。"""
+    section("测试: 文件占用重试、开放式 Range 分片与删除前停转码")
+    import shutil
+    import tempfile
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from app.api.server import create_app
+    from app.db.models import MediaFile
+    from app.services import file_ops, transcode_service, unit_service
+
+    # 1) 识别 Windows 共享冲突（0x80270028 / WinError 32）并短暂重试
+    check("file_ops 暴露 IN_USE_REASON 常量",
+          hasattr(file_ops, "IN_USE_REASON") and bool(file_ops.IN_USE_REASON))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="media_inuse_"))
+    try:
+        f1 = tmp_dir / "locked.mov"
+        f1.write_bytes(b"0" * 16)
+        attempts = {"n": 0}
+
+        def _flaky_send2trash(p):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise OSError("[WinError -2144927704] OLE error 0x80270028: locked")
+            Path(p).unlink(missing_ok=True)
+
+        with patch("send2trash.send2trash", side_effect=_flaky_send2trash):
+            ok, msg = file_ops.move_to_trash(f1)
+        check("瞬时 0x80270028 占用经短暂重试后成功", ok and attempts["n"] == 2)
+
+        f2 = tmp_dir / "always_locked.mov"
+        f2.write_bytes(b"0" * 16)
+
+        def _always_locked(p):
+            raise OSError("[WinError -2144927704] OLE error 0x80270028: locked")
+
+        with patch("send2trash.send2trash", side_effect=_always_locked):
+            ok2, msg2 = file_ops.move_to_trash(f2)
+        check("持续 0x80270028 失败返回含 IN_USE_REASON 的可读中文提示",
+              not ok2 and getattr(file_ops, "IN_USE_REASON", "正在被占用") in msg2)
+
+        # 2) 大文件开放式 Range: bytes=0- 必须按上限分片返回 206，避免长占文件句柄
+        big_dir = tmp_dir / "big_unit"
+        big_dir.mkdir()
+        big_file = big_dir / "IMG_6547.MOV"
+        big_size = 3 * 1024 * 1024 + 512  # > 2MB
+        big_file.write_bytes(b"A" * big_size)
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp_dir))
+            unit = q.create_unit(session, str(big_dir), "big_unit", root.id,
+                                 file_count=1, total_size=big_size)
+            mf = MediaFile(
+                path=str(big_file), filename="IMG_6547.MOV",
+                media_type="video", extension=".mov",
+                size_bytes=big_size, resource_unit_id=unit.id,
+            )
+            session.add(mf)
+            session.flush()
+            root_id, unit_id, mf_id = root.id, unit.id, mf.id
+
+        try:
+            client = TestClient(create_app(AppConfig()))
+            resp = client.get(f"/api/files/{mf_id}/stream", headers={"Range": "bytes=0-"})
+            check("大文件开放式 Range 返回 206 Partial Content", resp.status_code == 206)
+            check("大文件开放式 Range 单次响应长度受上限控制（<= 2MB）",
+                  0 < len(resp.content) <= 2 * 1024 * 1024)
+            cr = resp.headers.get("content-range", "")
+            check("Content-Range 携带完整文件总大小", cr.endswith(f"/{big_size}"))
+
+            # 3) delete_unit 删除前应先取消该单元名下运行中的转码任务
+            canceled_ids = []
+            has_cancel = hasattr(transcode_service, "cancel_running_for_files")
+            check("transcode_service 暴露 cancel_running_for_files", has_cancel)
+            if has_cancel:
+                with patch.object(
+                    transcode_service, "cancel_running_for_files",
+                    side_effect=lambda fids, **kw: canceled_ids.extend(fids) or len(fids),
+                ):
+                    del_res = unit_service.delete_unit(unit_id, mode="delete", config=AppConfig())
+                check("delete_unit 删除前已触发取消关联转码任务", mf_id in canceled_ids)
+                check("大文件流读取后目录可正常删除（无句柄残留）",
+                      del_res.ok and not big_dir.exists())
+        finally:
+            with DatabaseManager.session() as session:
+                if q.get_unit_by_id(session, unit_id):
+                    q.delete_resource_unit(session, unit_id)
+                q.remove_library_root(session, root_id)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_desktop_ui_redesign():
+    """桌面端双主题、紧凑壳层、收藏直达、自由分割线、左树新列、响应网格与内嵌查重/设置页。"""
+    section("测试: 桌面端 UI 现代双主题与核心交互重构")
+    from datetime import datetime
+    from PySide6.QtCore import QSettings, QSize, Qt
+    from PySide6.QtGui import QKeyEvent, QResizeEvent
+    from PySide6.QtWidgets import QApplication, QHeaderView
+    from app.ui import theme
+    from app.ui.dialogs.settings import SettingsDialog
+    from app.ui.left_panel.folder_tree import FolderTreeModel, FolderTreeView, TreeNode
+    from app.ui.main_window import MainWindow
+    from app.ui.right_panel.thumbnail_grid import FolderCardModel, ThumbnailGridModel, ThumbnailGridView
+    from app.utils.constants import DEDUP_RESULT_VERSION
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. 双主题引擎：默认浅色，动态切换浅/深，QSS 无残留占位符
+    saved_mode = theme.get_theme_mode()
+    try:
+        eff_light = theme.apply_theme(app, "light")
+        check("浅色主题生效且 token 正确",
+              eff_light == "light" and not theme.is_dark() and theme.BASE == "#FFFFFF")
+        qss_light = theme.build_stylesheet()
+        check("浅色 QSS 非空且无残留占位符",
+              len(qss_light) > 1000 and "statusBarCancel" in qss_light
+              and "{{" not in qss_light and "}}" not in qss_light)
+
+        eff_dark = theme.apply_theme(app, "dark")
+        check("深色主题生效且 token 正确",
+              eff_dark == "dark" and theme.is_dark() and theme.BASE == "#111318")
+        qss_dark = theme.build_stylesheet()
+        check("深色 QSS 非空且无残留占位符",
+              len(qss_dark) > 1000 and "statusBarCancel" in qss_dark
+              and "{{" not in qss_dark and "}}" not in qss_dark)
+    finally:
+        theme.apply_theme(app, saved_mode or "light")
+
+    # 2. 左树：纯容量、YY-MM-DD、分类汇总日期与收藏标记、Interactive 列宽、窄宽不藏日期、收藏平铺
+    cfg = AppConfig()
+    tree_model = FolderTreeModel(cfg)
+    cat_a = TreeNode(
+        node_type="category", node_id=-1, name="4.15", path=r"Z:\Redesign\4.15",
+        file_count=10, total_size=2 * 1024**3, unit_count=2,
+        children=[
+            TreeNode(node_type="unit", node_id=101, name="FavUnit", path=r"Z:\Redesign\4.15\Fav",
+                     file_count=5, total_size=1024**3, is_starred=True, created_at="2026-04-15T10:00:00"),
+            TreeNode(node_type="unit", node_id=102, name="OldUnit", path=r"Z:\Redesign\4.15\Old",
+                     file_count=5, total_size=1024**3, is_starred=False, created_at="2025-12-01T08:00:00"),
+        ],
+    )
+    cat_b = TreeNode(
+        node_type="category", node_id=-1, name="5.01", path=r"Z:\Redesign\5.01",
+        file_count=3, total_size=512 * 1024**2, unit_count=1,
+        children=[
+            TreeNode(node_type="unit", node_id=103, name="NewUnit", path=r"Z:\Redesign\5.01\New",
+                     file_count=3, total_size=512 * 1024**2, is_starred=False, created_at="2026-05-01T12:00:00"),
+        ],
+    )
+    root_n = TreeNode(
+        node_type="root", node_id=1, name="测试库", path=r"Z:\Redesign",
+        file_count=13, total_size=2560 * 1024**2, unit_count=3,
+        children=[cat_a, cat_b],
+    )
+    tree_model._all_roots = [root_n]
+    tree_model._rebuild_visible_roots()
+    tree_model.beginResetModel()
+    tree_model.endResetModel()
+
+    view = FolderTreeView(tree_model)
+    cat_a_idx = tree_model.get_index_by_node(cat_a)
+    u101_idx = tree_model.get_index_by_node(cat_a.children[0])
+    size_txt = tree_model.data(tree_model.index(u101_idx.row(), FolderTreeModel.COL_SIZE, cat_a_idx))
+    date_txt = tree_model.data(tree_model.index(u101_idx.row(), FolderTreeModel.COL_DATE, cat_a_idx))
+    cat_date_txt = tree_model.data(tree_model.index(cat_a_idx.row(), FolderTreeModel.COL_DATE, tree_model.index(0, 0)))
+    cat_name_txt = tree_model.data(tree_model.index(cat_a_idx.row(), FolderTreeModel.COL_NAME, tree_model.index(0, 0)))
+    cat_size_txt = tree_model.data(tree_model.index(cat_a_idx.row(), FolderTreeModel.COL_SIZE, tree_model.index(0, 0)))
+
+    check("左树大小列仅显示纯容量", "个 ·" not in size_txt and "GB" in size_txt and "组 ·" not in cat_size_txt)
+    check("左树日期列显示紧凑 YY-MM-DD", date_txt == "26-04-15")
+    check("分类目录自动汇总最新日期", cat_date_txt == "26-04-15")
+    check("分类目录含收藏时带 ★ 且无 emoji", "★" in cat_name_txt and "📁" not in cat_name_txt)
+    check("标签列默认隐藏", view.isColumnHidden(FolderTreeModel.COL_TAGS))
+    check("大小/日期列支持手动拖拽调整",
+          view.header().sectionResizeMode(FolderTreeModel.COL_SIZE) == QHeaderView.ResizeMode.Interactive
+          and view.header().sectionResizeMode(FolderTreeModel.COL_DATE) == QHeaderView.ResizeMode.Interactive)
+    view.resizeEvent(QResizeEvent(QSize(320, 400), QSize(500, 400)))
+    check("窄宽 320px 时不自动隐藏日期列", not view.isColumnHidden(FolderTreeModel.COL_DATE))
+
+    # 列宽与标签列状态存取
+    fake_store = QSettings("MediaManagerTest", "TreeColsTest")
+    try:
+        fake_store.clear()
+        view.header().resizeSection(FolderTreeModel.COL_SIZE, 112)
+        view.header().resizeSection(FolderTreeModel.COL_DATE, 98)
+        view.setColumnHidden(FolderTreeModel.COL_TAGS, False)
+        view.save_column_state(fake_store)
+        view.reset_column_widths()
+        view.setColumnHidden(FolderTreeModel.COL_TAGS, True)
+        view.restore_column_state(fake_store)
+        check("列宽与标签列显隐可持久化恢复",
+              view.header().sectionSize(FolderTreeModel.COL_SIZE) == 112
+              and view.header().sectionSize(FolderTreeModel.COL_DATE) == 98
+              and not view.isColumnHidden(FolderTreeModel.COL_TAGS))
+    finally:
+        fake_store.clear()
+
+    # 收藏平铺
+    check("收藏统计准确", tree_model.starred_count() == 1)
+    view.set_starred_only(True)
+    check("收藏模式直接平铺展示收藏单元",
+          tree_model.rowCount() == 1 and tree_model.get_roots()[0].node_id == 101)
+    view.set_starred_only(False)
+
+    # 3. 右侧网格：文件夹副标题 + 响应式铺满
+    fmodel = FolderCardModel([{
+        "unit_id": 101, "name": "FavUnit", "path": r"Z:\Fav",
+        "file_count": 55, "total_size": int(44.3 * 1024**3),
+        "content_modified_at": "2026-04-15T10:00:00",
+    }])
+    f_sub = fmodel.data(fmodel.index(0, 0), Qt.ItemDataRole.UserRole + 3)
+    check("文件夹卡片副标题为「大小 · YY-MM-DD」", "GB" in f_sub and "26-04-15" in f_sub and "个文件" not in f_sub)
+
+    gview = ThumbnailGridView(ThumbnailGridModel(cfg), cfg)
+    c778 = gview._compute_responsive_grid(778, is_folder=False)
+    c430 = gview._compute_responsive_grid(430, is_folder=False)
+    c1100 = gview._compute_responsive_grid(1100, is_folder=False)
+    check("右网格 778px 自动排 3 列且几乎无留白", (762 // c778[0]) == 3 and (762 % c778[0]) < 10)
+    check("右网格 430px 自动排 2 列", (414 // c430[0]) == 2)
+    check("右网格 1100px 自动排 4 列", (1084 // c1100[0]) == 4)
+
+    # 4. 嵌入式设置表单（保存不关窗 + Esc 不隐藏）
+    emb = SettingsDialog(cfg, embedded=True)
+    saved = []
+    emb.settings_saved.connect(saved.append)
+    emb.show()
+    emb.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    check("内嵌设置页按 Esc 不隐藏", emb.isVisible())
+    emb._on_save()
+    check("内嵌设置页保存发出信号且保持可见", len(saved) == 1 and emb.isVisible())
+    emb.close()
+
+    # 5. MainWindow：分割线无 480 上限、顶栏折行、真查重页与 stale 屏蔽、角标同步
+    with DatabaseManager.session() as session:
+        rr = q.add_library_root(session, r"Z:\RedesignDedup")
+        ua = q.create_unit(session, r"Z:\RedesignDedup\A", "DupA", rr.id, file_count=10, total_size=1000)
+        ub = q.create_unit(session, r"Z:\RedesignDedup\B", "DupB", rr.id, file_count=10, total_size=1000)
+        uc = q.create_unit(session, r"Z:\RedesignDedup\C", "StaleC", rr.id, file_count=5, total_size=500)
+        dr1 = q.upsert_dedup_result(session, ua.id, ub.id, 0.9, 9, 10, 10, "md5",
+                                    match_level="duplicate", evidence_kind="file",
+                                    computed_version=DEDUP_RESULT_VERSION)
+        dr2 = q.upsert_dedup_result(session, ua.id, uc.id, 0.5, 4, 10, 5, "phash",
+                                    match_level="related", evidence_kind="file",
+                                    computed_version=0)
+        dr1_id, dr2_id = dr1.id, dr2.id
+
+    win = MainWindow(cfg)
+    try:
+        win.resize(1360, 820)
+        win.show()
+        app.processEvents()
+        check("左侧面板取消 480px 硬上限", win._left_panel.maximumWidth() > 480)
+        check("最小宽度约束为左 300 / 右 420",
+              win._left_panel.minimumWidth() == 300 and win._right_panel.minimumWidth() == 420)
+        check("分割线拖拽热区放宽至 6px", win._splitter.handleWidth() == 6)
+
+        # 验证恢复 620px 左宽不再被钳位到 480
+        win._splitter.setSizes([620, 620])
+        app.processEvents()
+        check("左栏可拉宽到 600px+", win._left_panel.width() >= 600)
+
+        # 顶栏宽窄折行
+        win._unit_header.resize(760, 80)
+        win._unit_header.resizeEvent(QResizeEvent(QSize(760, 80), QSize(500, 80)))
+        check("顶栏 760px 为单行", not win._unit_header.is_wrapped())
+        win._unit_header.resize(500, 100)
+        win._unit_header.resizeEvent(QResizeEvent(QSize(500, 100), QSize(760, 80)))
+        check("顶栏 500px 自动折两行", win._unit_header.is_wrapped())
+
+        # 真查重页：角标 + stale 旧数字屏蔽
+        win._refresh_dedup_stats()
+        check("查重侧栏角标显示待处理数", win._nav_rail._buttons[2].badge_count() >= 2)
+        check("查重页 stale 提示条显示", not win._dedup_stale_banner.isHidden())
+        win._set_dedup_tab("related")
+        stale_texts = [win._dedup_table.item(r, 2).text() for r in range(win._dedup_table.rowCount())]
+        check("旧规则记录在查重表显示「旧规则待重算」", "旧规则待重算" in stale_texts)
+        win._set_dedup_tab("duplicate")
+        dup_texts = [win._dedup_table.item(r, 2).text() for r in range(win._dedup_table.rowCount())]
+        check("重复记录在查重表显示文件重叠", any("9/10" in t for t in dup_texts))
+        check("工具页已移除消息中心和重复人脸重扫", len(win._nav_cards) == 6)
+    finally:
+        win.stop_background_workers()
+        win.close()
+        with DatabaseManager.session() as session:
+            from app.db.models import DedupResult, MediaLibraryRoot, ResourceUnit
+            session.query(DedupResult).filter(DedupResult.id.in_([dr1_id, dr2_id])).delete(synchronize_session=False)
+            session.query(ResourceUnit).filter(ResourceUnit.library_root_id == rr.id).delete(synchronize_session=False)
+            session.query(MediaLibraryRoot).filter(MediaLibraryRoot.id == rr.id).delete(synchronize_session=False)
+    _ = datetime
+
+
 def main():
     global _passed, _failed
     _passed = 0
@@ -9653,6 +10330,14 @@ def main():
         test_watcher_ignores_pure_reads_and_batches_ui()
         test_messages_delete_read_and_physical_dismiss()
         test_face_first_cover_and_video_thumbnail()
+        test_scanner_smart_bucketing_and_rules()
+        test_tree_builder_single_chain_collapse()
+        test_migration_v9_to_v10_and_loose_delete_safety()
+        test_thumbnail_sharding_backward_compat()
+        test_desktop_multilevel_tree_and_subdir_filter()
+        test_volume_present_and_desktop_transcode_settings()
+        test_delete_in_use_retry_and_open_range_chunk()
+        test_desktop_ui_redesign()
 
     finally:
         # 清理数据库连接

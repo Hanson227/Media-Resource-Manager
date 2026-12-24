@@ -1076,6 +1076,136 @@ def test_preview_scroll_restore(page):
     check("URL 已回到文件列表页", "/preview/" not in current_url)
 
 
+def test_units_return_immediate_scroll(page):
+    """回归：进入文件夹后返回首页应立即可滚动，不因高度坍塌或异步请求锁住滚动。"""
+    section("Web 测试 6.5: 文件夹返回首页立即可滚动")
+    base = f"http://127.0.0.1:{_PORT}"
+    page.set_viewport_size({"width": 390, "height": 844})
+
+    # 造 24 个单元，保证手机视口下有充足的纵向滚动空间
+    fake_units = [
+        {
+            "id": i,
+            "name": f"滚动测试单元_{i:02d}",
+            "path": f"D:\\ScrollTest\\单元_{i:02d}",
+            "file_count": 3,
+            "total_size": 1024 * 1024 * i,
+            "is_manual": False,
+            "is_starred": False,
+            "status": "active",
+            "library_root_id": 1,
+            "library_root_name": "测试盘",
+            "cover_file_id": None,
+            "created_at": "2025-01-01T00:00:00",
+            "content_modified_at": "2025-01-01T00:00:00",
+        }
+        for i in range(1, 25)
+    ]
+
+    units_calls = {"count": 0}
+    hold_units = []
+    hold_files = []
+
+    def handle_units(route):
+        units_calls["count"] += 1
+        if units_calls["count"] >= 2:
+            # 第二次（从文件夹返回首页时）挂起请求，验证首帧不坍塌、立即可滑
+            hold_units.append(route)
+            return
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"units": fake_units}, ensure_ascii=False),
+        )
+
+    def handle_files(route):
+        hold_files.append(route)
+
+    page.route("**/api/units", handle_units)
+    page.route("**/api/units/*/files", handle_files)
+    try:
+        page.goto(f"{base}/#/units")
+        page.reload()
+        page.locator(".unit-card").nth(10).wait_for(state="visible", timeout=5000)
+        page.wait_for_timeout(550)
+
+        # 在首页向下滚动并点进一个位于视口中部的文件夹
+        page.evaluate("document.querySelector('.app-main').scrollTop = 420")
+        page.wait_for_timeout(80)
+        page.locator(".unit-card").nth(10).locator(".cover").click()
+        page.wait_for_function("() => location.hash.startsWith('#/units/')", timeout=5000)
+
+        # 在文件夹接口尚未返回时立刻点返回首页
+        page.locator(".top-btn[title='返回']").click()
+        page.wait_for_function("() => location.hash === '#/units'", timeout=5000)
+        page.wait_for_timeout(80)
+
+        # 关键断言：返回首页后，即使 /api/units 仍在后台刷新，卡片立刻可见且可滑动
+        immediate = page.evaluate("""() => {
+            const main = document.querySelector('.app-main');
+            const cards = document.querySelectorAll('.unit-card').length;
+            const dots = document.querySelectorAll('.loading-dots').length;
+            const restored = main ? main.scrollTop : -1;
+            if (main) main.scrollTop = restored + 220;
+            const after = main ? main.scrollTop : -1;
+            const mainStyle = main ? getComputedStyle(main) : null;
+            return {
+                cards,
+                dots,
+                scrollHeight: main ? main.scrollHeight : 0,
+                clientHeight: main ? main.clientHeight : 0,
+                restored,
+                after,
+                moved: after >= restored + 180,
+                webkitTouch: mainStyle ? (mainStyle.webkitOverflowScrolling || '') : '',
+            };
+        }""")
+        check("返回首页首帧直接渲染缓存卡片，不坍塌为 loading-dots",
+              immediate["cards"] == 24 and immediate["dots"] == 0)
+        check("返回首页后无需等待刷新即恢复之前滚动位置",
+              immediate["restored"] >= 350)
+        check("返回首页后立即可继续向下滑动",
+              immediate["moved"])
+
+        # 释放之前未完成的文件夹请求 + 后台 /api/units 刷新请求
+        for r in hold_files:
+            r.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"unit_name": "滚动测试单元", "files": []}, ensure_ascii=False),
+            )
+        hold_files.clear()
+        for r in hold_units:
+            r.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"units": fake_units}, ensure_ascii=False),
+            )
+        hold_units.clear()
+        page.wait_for_timeout(120)
+
+        # 后台刷新与迟到的旧页响应不应把用户刚滑动到的新位置重置回去
+        after_bg = page.evaluate("() => document.querySelector('.app-main').scrollTop")
+        check("后台刷新与旧页迟到响应不覆盖用户已滑动的位置",
+              after_bg >= immediate["after"] - 10)
+    finally:
+        for r in hold_files:
+            try:
+                r.abort()
+            except Exception:
+                pass
+        for r in hold_units:
+            try:
+                r.abort()
+            except Exception:
+                pass
+        page.unroute("**/api/units", handle_units)
+        page.unroute("**/api/units/*/files", handle_files)
+        page.goto(f"{base}/#/units")
+        page.reload()
+        page.wait_for_load_state("networkidle")
+
+
 def test_navigation_tabs(page):
     """验证底部导航栏功能。"""
     section("Web 测试 7: 底部导航")
@@ -1661,6 +1791,51 @@ def test_unit_delete_from_card_menu(page):
         else:
             check("回收站不可用时单元记录保留（无孤儿）", True)
             check("回收站不可用时文件夹仍在", paths[0].parent.exists())
+    finally:
+        page.remove_listener("dialog", on_dialog)
+        import shutil
+        with DatabaseManager.session() as session:
+            q.delete_resource_unit(session, unit_id)
+        shutil.rmtree(paths[0].parent.parent, ignore_errors=True)
+
+
+def test_unit_delete_in_use_no_permanent_fallback(page):
+    """Web 删除文件夹遇文件占用（WinError 32 / 0x80270028）时提示关闭占用，不弹永久删除。"""
+    section("Web 测试 12b: 文件被占用时不误弹永久删除")
+    from unittest.mock import patch
+    from app.db import queries as q
+    from app.services import file_ops
+
+    unit_id, _file_ids, paths = _seed_temp_unit("Web占用文件夹", ["locked.jpg"])
+    dialogs: list = []
+    on_dialog = _attach_dialog_auto_accept(page, dialogs)
+    try:
+        page.goto(f"http://127.0.0.1:{_PORT}/#/units")
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        card = page.locator(".unit-card", has_text="Web占用文件夹").first
+        card.wait_for(state="attached", timeout=5000)
+        card.locator(".card-more").click()
+
+        sheet = page.locator(".sheet-panel")
+        sheet.wait_for(state="visible", timeout=3000)
+        with patch.object(
+            file_ops,
+            "move_to_trash",
+            return_value=(
+                False,
+                f"文件{file_ops.IN_USE_REASON}，请先关闭正在播放/预览或占用该文件的程序后重试（OLE error 0x80270028）",
+            ),
+        ):
+            page.locator(".sheet-item", has_text="删除文件夹").first.click()
+            page.wait_for_timeout(800)
+
+        check("文件被占用时弹出中文占用提示",
+              any("正在被占用" in m for m in dialogs))
+        check("文件被占用时不弹出「永久删除」选项",
+              page.locator(".sheet-item", has_text="永久删除").count() == 0)
+        with DatabaseManager.session() as session:
+            check("文件被占用时数据库记录保留", q.get_unit_by_id(session, unit_id) is not None)
     finally:
         page.remove_listener("dialog", on_dialog)
         import shutil
@@ -2892,6 +3067,8 @@ def test_settings_data_location(page):
     check("展示数据目录行", "数据目录" in text)
     check("展示数据库行", "数据库" in text)
     check("展示缩略图缓存行", "缩略图缓存" in text)
+    check("展示转码缓存行", "转码缓存" in text)
+    check("展示转码缓存上限行", "转码缓存上限" in text)
     # 手机访问地址：测试服务监听 127.0.0.1，必须如实提示"手机连不上"，
     # 否则用户会拿着 127.0.0.1 在手机上试（真实报障）。
     check("展示手机访问行", "手机访问" in text)
@@ -2904,6 +3081,22 @@ def test_settings_data_location(page):
           page.locator(".settings-actions button", has_text="迁移").count() >= 1)
     check("提供修改缩略图目录入口",
           page.locator(".settings-actions button", has_text="缩略图目录").count() >= 1)
+    check("提供清理转码缓存入口",
+          page.locator(".settings-actions button", has_text="清理转码缓存").count() >= 1)
+
+    # 切换转码缓存上限按钮
+    import requests
+    orig_cap = requests.get(f"http://127.0.0.1:{_PORT}/api/settings", timeout=5).json().get("transcode_cache_max_gb")
+    btn_10 = page.locator(".settings-row .cache-cap-options button", has_text="10 GB")
+    if btn_10.count() >= 1:
+        btn_10.first.click()
+        page.wait_for_timeout(400)
+        new_cap = requests.get(f"http://127.0.0.1:{_PORT}/api/settings", timeout=5).json().get("transcode_cache_max_gb")
+        check("点击 10 GB 按钮后服务端上限生效", float(new_cap) == 10.0)
+        # 还原原上限
+        if orig_cap is not None and float(orig_cap) != 10.0:
+            requests.post(f"http://127.0.0.1:{_PORT}/api/settings/transcode",
+                          json={"max_cache_gb": float(orig_cap)}, timeout=5)
 
 
 def test_settings_tools_sections(page):
@@ -3144,6 +3337,129 @@ def test_lite_mode_hides_dedup(page):
 # 主入口
 # ============================================================
 
+def test_phase1_tree_rules_and_subdir_filter(page):
+    """Phase 1: 平铺相对路径、按目录单链折叠钻取、目录规则、子目录筛选胶囊与大单元增量加载。"""
+    section("Web 测试 P1: 多级目录浏览 / 规则 / 子目录胶囊 / 增量加载")
+    import shutil
+    import tempfile
+    from PIL import Image
+    from app.db import queries as q
+    from app.services import scan_service, unit_service
+
+    tmp = Path(tempfile.mkdtemp(prefix="pw_p1_"))
+    root_id = None
+    try:
+        # 1) 单链套娃 + 语义分桶 P/V + 根目录散落文件
+        model_dir = tmp / "Wrap1" / "Wrap2" / "Cat" / "ModelPV"
+        (model_dir / "P").mkdir(parents=True)
+        (model_dir / "V").mkdir(parents=True)
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(tmp / "root_loose.jpg")
+        Image.new("RGB", (8, 8), (20, 30, 40)).save(model_dir / "main.jpg")
+        Image.new("RGB", (8, 8), (30, 40, 50)).save(model_dir / "P" / "p1.jpg")
+        Image.new("RGB", (8, 8), (40, 50, 60)).save(model_dir / "V" / "v1.jpg")
+
+        # 2) 大单元（140 个文件，触发 renderLimit=120 增量渲染）
+        big_dir = tmp / "BigUnit"
+        big_dir.mkdir(parents=True)
+        for i in range(140):
+            Image.new("RGB", (8, 8), (i % 255, 80, 120)).save(big_dir / f"f_{i:03d}.jpg")
+
+        cfg = AppConfig().with_updates(
+            media_extensions=frozenset({".jpg", ".png", ".mp4"}),
+            thumbnail_cache_dir=_thumb_cache_dir(),
+        )
+        outcome = scan_service.run_scan(cfg, tmp, enforce_root_guard=False)
+        root_id = outcome.saved.root_id if outcome.saved else None
+        with DatabaseManager.session() as session:
+            model_u = q.get_unit_by_path(session, str(model_dir))
+            big_u = q.get_unit_by_path(session, str(big_dir))
+            model_uid = model_u.id if model_u else None
+            big_uid = big_u.id if big_u else None
+        check("测试夹具扫描完成（ModelPV 归并 + BigUnit）",
+              model_uid is not None and big_uid is not None)
+
+        # 平铺模式：相对路径副标题 + 散落徽章（reload 确保拿到新扫入的单元）
+        page.evaluate("() => localStorage.setItem('units_view_mode', 'flat')")
+        page.goto(f"http://127.0.0.1:{_PORT}/#/units")
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(700)
+        rel_texts = page.locator(".unit-rel-path").all_text_contents()
+        check("平铺模式显示相对分类路径 Wrap1 / Wrap2 / Cat",
+              any("Wrap1 / Wrap2 / Cat" in t for t in rel_texts))
+        check("散落单元显示「散落」徽章",
+              page.locator(".loose-badge", has_text="散落").count() >= 1)
+
+        # 按目录模式：单链折叠卡片 + 点击钻取 + 面包屑
+        page.locator("button[data-view-mode='tree']").click()
+        page.wait_for_timeout(700)
+        cat_card = page.locator(".category-card", has_text="Wrap1 / Wrap2 / Cat").first
+        check("按目录模式自动折叠单链套娃目录 Wrap1 / Wrap2 / Cat",
+              cat_card.count() >= 1)
+        cat_card.click()
+        page.wait_for_timeout(400)
+        check("点击分类卡片出现面包屑并展示 ModelPV",
+              page.locator(".tree-breadcrumb").count() >= 1
+              and page.locator(".unit-card", has_text="ModelPV").count() >= 1)
+
+        # 通过目录规则接口将 ModelPV 拆分为分类目录并恢复
+        import requests
+        r_set = requests.post(
+            f"http://127.0.0.1:{_PORT}/api/units/folder-rules",
+            json={"path": str(model_dir), "rule_type": "force_container"},
+            timeout=10,
+        )
+        check("POST /api/units/folder-rules 拆分成功", r_set.status_code == 200)
+        r_del = requests.delete(
+            f"http://127.0.0.1:{_PORT}/api/units/folder-rules",
+            json={"path": str(model_dir)},
+            timeout=10,
+        )
+        check("DELETE /api/units/folder-rules 恢复成功", r_del.status_code == 200)
+        with DatabaseManager.session() as session:
+            model_u = q.get_unit_by_path(session, str(model_dir))
+            model_uid = model_u.id if model_u else model_uid
+
+        # 恢复平铺模式默认，避免影响后续用例
+        page.evaluate("() => localStorage.setItem('units_view_mode', 'flat')")
+
+        # 子目录筛选胶囊
+        page.goto(f"http://127.0.0.1:{_PORT}/#/units/{model_uid}")
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(600)
+        check("归并单元显示子目录筛选胶囊条",
+              page.locator(".subdir-filter-bar .subdir-chip").count() == 4)
+        page.locator(".subdir-chip[data-subdir='P']").click()
+        page.wait_for_timeout(200)
+        check("点击子目录胶囊 P 后仅剩 1 个文件",
+              page.locator(".feed-item").count() == 1)
+
+        # 大单元增量加载（140 文件 → 首屏 120 → 点加载更多后 140）
+        page.goto(f"http://127.0.0.1:{_PORT}/#/units/{big_uid}")
+        page.wait_for_load_state("networkidle")
+        page.wait_for_timeout(600)
+        initial_items = page.locator(".feed-item").count()
+        load_more_btn = page.locator(".load-more-btn")
+        check(f"大单元首屏增量渲染 ≤120（实际 {initial_items}）", initial_items == 120)
+        if load_more_btn.count() >= 1:
+            load_more_btn.click()
+            page.wait_for_timeout(300)
+        check("点击加载更多后显示全部 140 项",
+              page.locator(".feed-item").count() == 140)
+    finally:
+        if root_id is not None:
+            try:
+                from app.services.library_service import remove_root_records
+                remove_root_records(root_id)
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            page.evaluate("() => localStorage.setItem('units_view_mode', 'flat')")
+        except Exception:
+            pass
+
+
 def main():
     print("=" * 60)
     print("  Web 前端 Playwright 功能测试")
@@ -3220,6 +3536,7 @@ def main():
             test_preview_auto_transcode(page)
             test_preview_quality_menu(page)
             test_preview_ios_and_seek_optimizations(page)
+            test_units_return_immediate_scroll(page)
 
             # 重新加载使 localStorage 生效（绕过 PIN 页）
             page.goto(f"http://127.0.0.1:{_PORT}/#/units")
@@ -3259,6 +3576,7 @@ def main():
             page.goto(f"http://127.0.0.1:{_PORT}/#/units")
             page.wait_for_load_state("networkidle")
             test_unit_delete_from_card_menu(page)
+            test_unit_delete_in_use_no_permanent_fallback(page)
 
             # 查重分级语义（疑似重复 / 疑似相关）
             page.goto(f"http://127.0.0.1:{_PORT}/#/dedup")
@@ -3295,6 +3613,7 @@ def main():
             page.goto(f"http://127.0.0.1:{_PORT}/#/units")
             page.wait_for_load_state("networkidle")
             test_units_search(page)
+            test_phase1_tree_rules_and_subdir_filter(page)
 
             # 便携版：媒体库页（添加/扫描）、设置页数据位置、轻量档入口
             # 注意顺序：轻量档用例会 create_app → 吊销令牌，必须排在 PIN 用例之前

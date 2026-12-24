@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QMenu
 
 from app.db.engine import DatabaseManager
 from app.db import queries as q
+from app.utils.constants import FolderRuleType
 
 logger = logging.getLogger(__name__)
 
@@ -42,16 +43,24 @@ class FolderTreeContextMenu(QMenu):
     remove_root_requested = Signal(int)
     refresh_requested = Signal()
     heic_convert_requested = Signal(str)  # 目录下 HEIC 文件批量转 JPG (folder_path)
+    folder_rule_requested = Signal(str, str)  # (folder_path, rule_type)
+    folder_rule_clear_requested = Signal(str)  # (folder_path,)
+    copy_path_requested = Signal(str)
 
     def __init__(self, parent, unit_ids: list[int], model,
-                 root_id: int | None = None) -> None:
+                 root_id: int | None = None,
+                 category_node=None) -> None:
         super().__init__(parent)
         self._unit_ids = unit_ids
         self._model = model
         self._root_id = root_id
+        self._category_node = category_node
         self._build_menu()
 
     def _build_menu(self) -> None:
+        if self._category_node is not None:
+            self._build_category_menu()
+            return
         # 根目录右键菜单
         if self._root_id is not None:
             self._build_root_menu()
@@ -130,11 +139,34 @@ class FolderTreeContextMenu(QMenu):
         exclude_action.triggered.connect(lambda *args, uid=unit_id: self.exclude_requested.emit(uid))
         self.addAction(exclude_action)
 
-        # 删除文件夹
-        delete_action = QAction(f"删除「{node.name}」", self)
-        delete_action.setToolTip("将文件夹移至回收站，并从媒体库中移除所有相关记录")
+        # 删除文件夹 / 散落文件
+        if getattr(node, "is_loose", False):
+            delete_action = QAction(f"删除本层 {node.file_count} 个散落文件", self)
+            delete_action.setToolTip("仅将本层散落文件移至回收站，保留所有子文件夹")
+        else:
+            delete_action = QAction(f"删除「{node.name}」", self)
+            delete_action.setToolTip("将文件夹移至回收站，并从媒体库中移除所有相关记录")
         delete_action.triggered.connect(lambda *args, uid=unit_id: self.delete_requested.emit(uid))
         self.addAction(delete_action)
+
+        # 目录识别规则（拆分为分类目录 / 恢复自动识别）
+        self.addSeparator()
+        if not getattr(node, "is_loose", False):
+            split_cat_action = QAction("拆分为分类目录（按子目录识别）", self)
+            split_cat_action.setToolTip("下次扫描不再合并此目录下的子文件夹")
+            split_cat_action.triggered.connect(
+                lambda *args, p=node.path: self.folder_rule_requested.emit(
+                    p, FolderRuleType.FORCE_CONTAINER.value
+                )
+            )
+            self.addAction(split_cat_action)
+        if getattr(node, "rule_type", None):
+            reset_rule_action = QAction("恢复自动识别", self)
+            reset_rule_action.setToolTip("清除此目录的人工识别规则")
+            reset_rule_action.triggered.connect(
+                lambda *args, p=node.path: self.folder_rule_clear_requested.emit(p)
+            )
+            self.addAction(reset_rule_action)
 
         self.addSeparator()
 
@@ -159,6 +191,45 @@ class FolderTreeContextMenu(QMenu):
             lambda *args, p=node.path: self.heic_convert_requested.emit(p)
         )
         self.addAction(heic_action)
+
+    def _build_category_menu(self) -> None:
+        """分类目录节点的右键菜单。"""
+        cat = self._category_node
+        cat_path = cat.path
+
+        force_unit_action = QAction("锁定为整单元（合并其下子目录）", self)
+        force_unit_action.setToolTip("将该目录及其全部子目录识别为同一个资源单元")
+        force_unit_action.triggered.connect(
+            lambda *args, p=cat_path: self.folder_rule_requested.emit(
+                p, FolderRuleType.FORCE_UNIT.value
+            )
+        )
+        self.addAction(force_unit_action)
+
+        force_container_action = QAction("保持为分类目录（禁止自动合并）", self)
+        force_container_action.setToolTip("始终将其作为分类目录，避免子文件夹被合并")
+        force_container_action.triggered.connect(
+            lambda *args, p=cat_path: self.folder_rule_requested.emit(
+                p, FolderRuleType.FORCE_CONTAINER.value
+            )
+        )
+        self.addAction(force_container_action)
+
+        if getattr(cat, "rule_type", None):
+            reset_action = QAction("恢复自动识别", self)
+            reset_action.setToolTip("清除此目录的人工规则")
+            reset_action.triggered.connect(
+                lambda *args, p=cat_path: self.folder_rule_clear_requested.emit(p)
+            )
+            self.addAction(reset_action)
+
+        self.addSeparator()
+        copy_action = QAction("复制路径", self)
+        copy_action.triggered.connect(lambda *args, p=cat_path: self.copy_path_requested.emit(p))
+        self.addAction(copy_action)
+        refresh_action = QAction("刷新", self)
+        refresh_action.triggered.connect(lambda: self.refresh_requested.emit())
+        self.addAction(refresh_action)
 
     def _build_root_menu(self) -> None:
         """根目录节点的右键菜单。"""

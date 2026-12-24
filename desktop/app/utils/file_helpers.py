@@ -129,6 +129,17 @@ def thumbnail_cache_stats(cache_dir) -> tuple:
     files = 0
     total = 0
     if directory and directory.is_dir():
+        for entry in directory.iterdir():
+            if entry.is_dir() and len(entry.name) == 2 and all(
+                ch in "0123456789abcdefABCDEF" for ch in entry.name
+            ):
+                for pattern in THUMBNAIL_CACHE_PATTERNS:
+                    for sub in entry.glob(pattern):
+                        try:
+                            total += sub.stat().st_size
+                            files += 1
+                        except OSError:
+                            continue
         for pattern in THUMBNAIL_CACHE_PATTERNS:
             for entry in directory.glob(pattern):
                 try:

@@ -29,7 +29,7 @@ from app.utils import paths as app_paths
 
 logger = logging.getLogger(__name__)
 
-BACKUP_KEEP = 3
+BACKUP_KEEP = 5
 """每个数据库最多保留的历史备份份数（超过则删最旧的）。"""
 
 _DB_SIDECARS = ("-wal", "-shm")
@@ -96,12 +96,13 @@ def verify_database(db_path) -> tuple:
         conn.close()
 
 
-def _prune_backups(db_path: Path) -> int:
+def _prune_backups(db_path: Path, keep: int = BACKUP_KEEP) -> int:
     """删除超出保留份数的历史备份（`<name>.bak_<时间戳>`）。"""
+    keep_n = max(1, int(keep))
     backups = sorted(db_path.parent.glob(db_path.name + ".bak_*"),
                      key=lambda p: p.name, reverse=True)
     removed = 0
-    for old in backups[BACKUP_KEEP:]:
+    for old in backups[keep_n:]:
         try:
             old.unlink()
             removed += 1
@@ -140,7 +141,7 @@ def backup_database(db_path=None, *, reason: str = "backup",
         return None
     logger.info(f"数据库已备份: {target}")
     try:
-        _prune_backups(db_path)
+        _prune_backups(db_path, keep=keep)
     except Exception as e:  # noqa: BLE001 — 清理失败不影响备份本身
         logger.debug(f"清理旧备份失败: {e}")
     return target
@@ -196,7 +197,7 @@ def copy_tree(src_dir, dst_dir, *, move: bool = False,
         return result
 
     try:
-        files = [entry for entry in src_dir.iterdir() if entry.is_file()]
+        files = [entry for entry in src_dir.rglob("*") if entry.is_file()]
     except OSError as e:
         result["ok"] = False
         result["message"] = str(e)
@@ -211,7 +212,9 @@ def copy_tree(src_dir, dst_dir, *, move: bool = False,
     try:
         dst_dir.mkdir(parents=True, exist_ok=True)
         for index, entry in enumerate(files, start=1):
-            target = dst_dir / entry.name
+            rel = entry.relative_to(src_dir)
+            target = dst_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 shutil.copy2(str(entry), str(target))
                 result["copied"] += 1
@@ -558,7 +561,7 @@ def inspect_data_root(target_root, *, marker_name: str = "") -> dict:
     try:
         if thumb_dir.is_dir():
             info["thumbnail_files"] = sum(
-                1 for p in thumb_dir.iterdir()
+                1 for p in thumb_dir.rglob("*")
                 if p.is_file() and not p.name.endswith(".meta")
             )
     except OSError:

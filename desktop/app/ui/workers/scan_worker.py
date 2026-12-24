@@ -21,11 +21,11 @@ from typing import Optional
 from PySide6.QtCore import QThread, Signal, Slot
 
 from config import AppConfig
-from app.core.scanner import MediaScanner, ScanResult
+from app.core.scanner import ScanResult
 from app.services.dedup_gate import acquire_dedup_gate, release_dedup_gate
 from app.services.scan_service import (
-    PATH_LOOKUP_CHUNK_SIZE, RootRemapRequired, load_existing_files,
-    save_scan_result,
+    PATH_LOOKUP_CHUNK_SIZE, RootRemapRequired, build_scanner,
+    load_existing_files, save_scan_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,9 +77,9 @@ class ScanWorker(QThread):
     def _run_scan(self) -> None:
         """扫描主体（调用方负责持有互斥闸门）。"""
         try:
-            scanner = MediaScanner(
-                extensions=self._config.media_extensions,
-                exclude_patterns=self._config.exclude_patterns,
+            scanner = build_scanner(
+                self._config,
+                self._root_path,
                 progress_callback=lambda cur, total: self.progress.emit(cur, total),
             )
 

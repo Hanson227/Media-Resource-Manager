@@ -42,6 +42,8 @@ router.beforeEach((to) => {
 let _fileScrollTop = 0;
 let _fileScrollAnchor = null;  // 返回时锚定的文件 id（优先于像素值）
 let _unitsScrollTop = 0;
+let _unitsCache = null;        // 首页单元分组缓存（stale-while-revalidate，返回首页首帧不坍塌）
+let _unitsCacheServer = '';    // 与缓存绑定的 serverUrl
 
 /* ========== Root App ========== */
 const App = {
@@ -186,9 +188,14 @@ const App = {
       if (!this.serverUrl) return;
       try {
         const data = await api(this.serverUrl, '/api/features');
+        const prevDataRoot = _features.data_root || '';
         Object.keys(_features).forEach((k) => {
           if (data[k] !== undefined) _features[k] = data[k];
         });
+        if (data.data_root !== undefined && (data.data_root || '') !== prevDataRoot) {
+          _unitsCache = null;
+          _unitsCacheServer = '';
+        }
         if (data.profile) _features.profile = data.profile;
         if (data.db_path) _features.db_path = data.db_path;
         if (data.thumbnail_cache_dir) _features.thumbnail_cache_dir = data.thumbnail_cache_dir;
@@ -247,6 +254,8 @@ const App = {
     onDisconnected() {
       this.serverUrl = '';
       this.pinUnlocked = false;
+      _unitsCache = null;
+      _unitsCacheServer = '';
       this.$router.push('/connect');
     },
     onLoading(v) { this.loading = v; },

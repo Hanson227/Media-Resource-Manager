@@ -29,7 +29,7 @@ from config import AppConfig
 from app.core.dedup_engine import UnitComparisonResult, FileMatch
 from app.db.engine import DatabaseManager
 from app.db import queries as q
-from app.ui.theme import SUBTEXT_0, RED, TEXT
+from app.ui import theme
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ class DedupCompareDialog(QDialog):
             f"{self._result.total_files_a} 个文件\n"
             f"匹配: {len(self._result.file_matches)} 对"
         )
-        left_info.setStyleSheet(f"color: {SUBTEXT_0}; padding: 4px;")
+        left_info.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 4px;")
         left_layout.addWidget(left_info)
 
         left_list = QListWidget()
@@ -104,10 +104,10 @@ class DedupCompareDialog(QDialog):
             head_text = (
                 f"疑似相关（非重复）· 杰卡德 {self._result.jaccard_similarity * 100:.1f}%"
             )
-            head_color = "#f9e2af"
+            head_color = theme.AMBER
         else:
             head_text = f"杰卡德相似度: {self._result.jaccard_similarity * 100:.1f}%"
-            head_color = RED
+            head_color = theme.RED
         jaccard_label = QLabel(head_text)
         jaccard_label.setStyleSheet(
             f"font-size: 16px; font-weight: bold; color: {head_color}; padding: 8px;"
@@ -121,7 +121,7 @@ class DedupCompareDialog(QDialog):
                 "但未达到「重复」标准，仅供了解，不建议删除。"
             )
             note.setWordWrap(True)
-            note.setStyleSheet(f"color: {SUBTEXT_0}; padding: 2px 8px;")
+            note.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 2px 8px;")
             note.setAlignment(Qt.AlignmentFlag.AlignCenter)
             center_layout.addWidget(note)
 
@@ -130,7 +130,7 @@ class DedupCompareDialog(QDialog):
         for mtype, count in self._result.match_counts.items():
             stats.append(f"{mtype}: {count} 对")
         stats_label = QLabel(" | ".join(stats))
-        stats_label.setStyleSheet(f"color: {SUBTEXT_0}; padding: 4px;")
+        stats_label.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 4px;")
         stats_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         center_layout.addWidget(stats_label)
 
@@ -143,7 +143,7 @@ class DedupCompareDialog(QDialog):
                 f"另有 {len(face_hints)} 对文件人脸相似（疑似同一人），"
                 f"未计入上述重复判定"
             )
-            hint_label.setStyleSheet(f"color: {SUBTEXT_0}; padding: 2px;")
+            hint_label.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 2px;")
             hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             hint_label.setToolTip(
                 "人脸相似只说明是同一个人，不能说明是同一份文件，请人工判断"
@@ -207,7 +207,7 @@ class DedupCompareDialog(QDialog):
             f"{self._result.total_files_b} 个文件\n"
             f"匹配: {len(self._result.file_matches)} 对"
         )
-        right_info.setStyleSheet(f"color: {SUBTEXT_0}; padding: 4px;")
+        right_info.setStyleSheet(f"color: {theme.SUBTEXT_0}; padding: 4px;")
         right_layout.addWidget(right_info)
 
         right_list = QListWidget()

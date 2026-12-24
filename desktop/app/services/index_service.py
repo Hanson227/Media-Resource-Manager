@@ -413,5 +413,6 @@ def run_index_pipeline(
 
     was_cancelled = is_cancelled()
     logger.info(f"索引完成: {hashed_count}/{total} 个文件")
+    DatabaseManager.checkpoint()
     return IndexRunResult(hashed_count=hashed_count, total=total,
                           cancelled=was_cancelled)

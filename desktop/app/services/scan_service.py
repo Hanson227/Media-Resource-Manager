@@ -21,8 +21,9 @@ from typing import Callable, Optional
 from app.core.scanner import MediaScanner, ScanResult
 from app.db.engine import DatabaseManager
 from app.db import queries as q
-from app.db.models import MediaFile
+from app.db.models import MediaFile, ResourceUnit
 from app.services.cleanup_service import CleanupService
+from app.utils.file_helpers import normalize_path
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,8 @@ def save_scan_result(result: ScanResult, *,
         rows_to_add: list = []
         move_updates: list = []
         heal_ids: list = []
+        absorbed_sources: dict[int, set[int]] = {}
+        produced_unit_ids: set[int] = set()
 
         for unit in result.units:
             existing_unit = q.get_unit_by_path(session, str(unit.path))
@@ -224,20 +227,25 @@ def save_scan_result(result: ScanResult, *,
             if existing_unit:
                 unit_id = existing_unit.id
                 q.update_unit_stats(session, unit_id, unit.file_count,
-                                    unit.total_size, content_modified_at=content_dt)
+                                    unit.total_size, content_modified_at=content_dt,
+                                    is_loose=unit.is_loose)
             else:
                 new_unit = q.create_unit(
                     session, path=str(unit.path), name=unit.name,
                     library_root_id=root.id, is_manual=False,
                     file_count=unit.file_count, total_size=unit.total_size,
-                    content_modified_at=content_dt)
+                    content_modified_at=content_dt, is_loose=unit.is_loose)
                 unit_id = new_unit.id
+            produced_unit_ids.add(unit_id)
 
             for df in unit.files:
                 existing_file = existing_map.get(str(df.path))
                 if existing_file is not None:
                     if existing_file.resource_unit_id != unit_id:
+                        old_uid = existing_file.resource_unit_id
                         move_updates.append((existing_file.id, unit_id))
+                        if old_uid:
+                            absorbed_sources.setdefault(unit_id, set()).add(old_uid)
                     # 自愈：md5 占位为空串说明历史索引失败/文件曾缺失，
                     # 文件已恢复 → 重置哈希让它重新进入待索引队列。
                     if existing_file.md5_hash == "":
@@ -262,6 +270,27 @@ def save_scan_result(result: ScanResult, *,
             q.update_file_unit(session, file_id, target_unit)
         for file_id in heal_ids:
             q.clear_stale_hash_placeholders(session, file_id)
+
+        # 元数据平滑继承：当原本拆碎的子单元全部文件被归并进父单元时，
+        # 自动把被吸收子单元的星标与手动封面继承给目标父单元。
+        if absorbed_sources:
+            for target_uid, source_uids in absorbed_sources.items():
+                fully_absorbed = [
+                    sid for sid in source_uids if sid not in produced_unit_ids
+                ]
+                if not fully_absorbed:
+                    continue
+                target_row = session.get(ResourceUnit, target_uid)
+                if target_row is None:
+                    continue
+                for src_row in session.query(ResourceUnit).filter(
+                    ResourceUnit.id.in_(fully_absorbed)
+                ).all():
+                    if src_row.is_starred and not target_row.is_starred:
+                        target_row.is_starred = True
+                    if src_row.cover_path and not target_row.cover_path:
+                        target_row.cover_path = src_row.cover_path
+            session.flush()
 
         # 清理：删除活跃单元中已不存在的文件记录及其缩略图缓存。
         # stat 已在事务外做完（见 _collect_missing_files），事务内只做 DB 删除。
@@ -295,6 +324,7 @@ def save_scan_result(result: ScanResult, *,
         root_id = root.id
 
     logger.info(f"数据库写入完成: 新增 {new_files} 个文件, 更新 {updated_files} 个文件")
+    DatabaseManager.checkpoint()
     return ScanSaveResult(
         root_id=root_id, new_files=new_files, updated_files=updated_files,
         moved_files=len(move_updates), healed_files=len(heal_ids),
@@ -347,31 +377,62 @@ def _check_mass_exclusion_guard(result: ScanResult) -> Optional[dict]:
     return detect_letter_change(root_path)
 
 
+def build_scanner(config, root_path, *,
+                  progress_callback: Optional[Callable[[int, int], None]] = None) -> MediaScanner:
+    """构造带人工规则与软件内部路径自排除的 MediaScanner（GUI 与 API 唯一共用）。"""
+    norm_root = normalize_path(root_path)
+    root_str = str(norm_root)
+    root_key = root_str.rstrip("\\/").lower()
+
+    folder_rules: dict[str, str] = {}
+    try:
+        with DatabaseManager.session() as session:
+            folder_rules = q.get_folder_rules_under_root(session, root_str)
+    except Exception as e:  # noqa: BLE001 — 无库/初始化前允许降级为无规则扫描
+        logger.debug(f"加载目录规则失败（按自动判定继续）: {e}")
+
+    exclude_paths: list[Path] = []
+    data_root = getattr(config, "data_root", None)
+    thumb_dir = getattr(config, "thumbnail_cache_dir", None)
+    db_path = getattr(config, "db_path", None)
+    candidates = []
+    if data_root:
+        candidates.append(Path(data_root))
+    if thumb_dir:
+        tp = Path(thumb_dir)
+        candidates.append(tp)
+        candidates.append(tp.parent / "transcode_cache")
+    if db_path:
+        candidates.append(Path(db_path).parent)
+    for cand in candidates:
+        try:
+            nc = normalize_path(cand)
+        except Exception:  # noqa: BLE001
+            continue
+        if str(nc).rstrip("\\/").lower() == root_key:
+            continue
+        exclude_paths.append(nc)
+
+    return MediaScanner(
+        extensions=config.media_extensions,
+        exclude_patterns=config.exclude_patterns,
+        progress_callback=progress_callback,
+        folder_rules=folder_rules,
+        exclude_paths=exclude_paths,
+        data_root_marker=getattr(config, "data_root_marker", ".media_manager_data.json"),
+    )
+
+
 def run_scan(config, root_path, *,
              progress_callback: Optional[Callable[[int, int], None]] = None,
              unit_callback: Optional[Callable[[str, int], None]] = None,
              file_callback: Optional[Callable[[str], None]] = None,
              cancelled: Optional[Callable[[], bool]] = None,
              enforce_root_guard: bool = True) -> ScanOutcome:
-    """执行一次完整扫描（扫描 + 落库），供 GUI 与 HTTP API 共用。
-
-    参数:
-        config: AppConfig（媒体扩展名 / 排除规则 / 缩略图缓存目录）。
-        root_path: 媒体库根目录。
-        progress_callback: (已完成, 总数) 进度回调。
-        unit_callback: 每个单元回调 (单元名, 文件数)。
-        file_callback: 每个新增文件回调（文件名）。
-        cancelled: 取消探测；取消时不落库（避免写入半截结果）。
-        enforce_root_guard: 见 save_scan_result。
-
-    返回:
-        ScanOutcome（cancelled=True 时 result 为 None）。
-    """
+    """执行一次完整扫描（扫描 + 落库），供 GUI 与 HTTP API 共用。"""
     root_path = Path(root_path)
-    scanner = MediaScanner(
-        extensions=config.media_extensions,
-        exclude_patterns=config.exclude_patterns,
-        progress_callback=progress_callback,
+    scanner = build_scanner(
+        config, root_path, progress_callback=progress_callback,
     )
 
     result = scanner.scan_root(root_path)

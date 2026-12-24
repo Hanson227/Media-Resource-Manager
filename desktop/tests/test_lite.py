@@ -1523,6 +1523,124 @@ def test_scan_via_api():
 # main
 # ============================================================
 
+def test_folder_rules_and_sharded_meta_remap():
+    """Phase 1: 盘符改库同步迁移 folder_rules 与 256 分桶缩略图 .meta。"""
+    section("测试 L22: folder_rules 与分桶缩略图 meta 随盘符改库")
+    import json as _json
+    import tempfile
+    import shutil
+    from app.services import path_remap_service as remap_svc
+
+    tmp = Path(tempfile.mkdtemp(prefix="lite_p1_remap_"))
+    try:
+        db = tmp / "test_lite_p1.db"
+        thumb_dir = tmp / "thumbs"
+        shard_dir = thumb_dir / f"{42 % 256:02x}"
+        shard_dir.mkdir(parents=True)
+        meta_file = shard_dir / "42_thumb.jpg.meta"
+        meta_file.write_text(
+            _json.dumps({"source_path": r"E:\OldLib\Set\a.jpg", "mtime": 1, "size": 2}),
+            encoding="utf-8",
+        )
+
+        DatabaseManager.dispose()
+        init_db(db)
+        migrate_db()
+        with DatabaseManager.session() as session:
+            q.add_library_root(session, r"E:\OldLib")
+            q.upsert_folder_rule(session, r"E:\OldLib\Set", "force_unit")
+
+        new_dir = tmp / "NewLib"
+        new_dir.mkdir()
+        res = remap_svc.apply_remap(
+            r"E:\OldLib", str(new_dir), cache_dir=thumb_dir, backup=False,
+        )
+        check("改库统计包含 folder_rules", res["updated"].get("folder_rules") == 1)
+        check("分桶缩略图 .meta 同步改写", res["thumbnail_meta"] == 1)
+        new_meta = _json.loads(meta_file.read_text(encoding="utf-8"))
+        check("meta.source_path 已指向新前缀", new_meta["source_path"].startswith(str(new_dir)))
+        with DatabaseManager.session() as session:
+            rule = q.get_folder_rule_by_path(session, str(new_dir / "Set"))
+            check("folder_rules 路径已改写并保留 rule_type",
+                  rule is not None and rule.rule_type == "force_unit")
+    finally:
+        DatabaseManager.dispose()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_save_config_relative_and_wal_and_backup_keep() -> None:
+    """数据外接加固：相对路径落盘、盘符切换绝对路径重映射、dispose WAL 合并、backup keep。"""
+    section("23. 数据外接加固（相对路径 / 重映射 / WAL / 备份）")
+    tmp = Path(tempfile.mkdtemp(prefix="media_ext_harden_"))
+    try:
+        # 1) save_config_preserving_profile 自动把 data_root 内的绝对路径还原为相对路径
+        data_root = tmp / "MediaData"
+        data_root.mkdir(parents=True)
+        cfg_file = tmp / "config.json"
+        cfg = AppConfig().with_updates(
+            data_root=data_root,
+            db_path=data_root / "data" / "media_manager.db",
+            thumbnail_cache_dir=data_root / "data" / ".thumbnails",
+        )
+        err = app_paths.save_config_preserving_profile(cfg, cfg_file)
+        check("保存配置成功", err == "")
+        saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+        check("db_path 还原为相对路径", saved["db_path"] == str(Path("data/media_manager.db")))
+        check("thumbnail_cache_dir 还原为相对路径",
+              saved["thumbnail_cache_dir"] == str(Path("data/.thumbnails")))
+
+        # 外部自定义缩略图目录应保持绝对路径不变
+        ext_thumb = tmp / "ExternalThumbs"
+        cfg_ext = cfg.with_updates(thumbnail_cache_dir=ext_thumb)
+        app_paths.save_config_preserving_profile(cfg_ext, cfg_file)
+        saved_ext = json.loads(cfg_file.read_text(encoding="utf-8"))
+        check("data_root 外部缩略图目录保持绝对路径",
+              Path(saved_ext["thumbnail_cache_dir"]) == ext_thumb)
+
+        # 2) resolve_paths 在盘符切换后把旧 cfg_root 下残留的绝对路径自动重映射到新 data_root
+        old_root = Path("Z:/OldDrive/MediaData") if os.name == "nt" else Path("/nonexistent_old/MediaData")
+        new_vol = tmp / "vol_new"
+        new_root = new_vol / "MediaData"
+        new_root.mkdir(parents=True)
+        app_paths.write_marker(new_root, data_root_id="uuid-rebase-001")
+        legacy_cfg = AppConfig().with_updates(
+            data_root=old_root,
+            data_root_id="uuid-rebase-001",
+            db_path=old_root / "data" / "media_manager.db",
+            thumbnail_cache_dir=old_root / "data" / ".thumbnails",
+        )
+        resolved = app_paths.resolve_paths(
+            legacy_cfg, app_dir_override=tmp / "app", volumes=[new_vol], create_marker=False,
+        )
+        check("盘符变化自动发现新数据根", resolved.data_root == new_root)
+        check("残留绝对 db_path 重映射到新数据根",
+              resolved.db_path == (new_root / "data" / "media_manager.db").resolve())
+        check("残留绝对 thumbnail_cache_dir 重映射到新数据根",
+              resolved.thumbnail_cache_dir == (new_root / "data" / ".thumbnails").resolve())
+
+        # 3) DatabaseManager.dispose() 自动合并 WAL
+        db_file = new_root / "data" / "media_manager.db"
+        init_db(db_file)
+        migrate_db()
+        with DatabaseManager.session() as s:
+            q.add_library_root(s, str(tmp / "media"))
+        DatabaseManager.dispose()
+        wal_file = db_file.with_name(db_file.name + "-wal")
+        check("dispose 后 WAL 不存在或已归零", (not wal_file.exists()) or wal_file.stat().st_size == 0)
+
+        # 4) backup_database(keep=2) 真实只保留 2 份
+        import time as _t
+        from app.services import data_relocation_service as relocation
+        for i in range(4):
+            relocation.backup_database(db_file, reason=f"r{i}", keep=2)
+            _t.sleep(0.05)
+        baks = list(db_file.parent.glob(db_file.name + ".bak_*"))
+        check(f"backup_database(keep=2) 仅保留 2 份（实际 {len(baks)}）", len(baks) == 2)
+    finally:
+        DatabaseManager.dispose()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> bool:
     """按顺序执行全部便携版用例。"""
     print("=" * 60)
@@ -1551,6 +1669,8 @@ def main() -> bool:
         test_data_relocation()
         test_lite_api()
         test_scan_via_api()
+        test_folder_rules_and_sharded_meta_remap()
+        test_save_config_relative_and_wal_and_backup_keep()
     finally:
         DatabaseManager.dispose()
         configure_pin_dir(None)

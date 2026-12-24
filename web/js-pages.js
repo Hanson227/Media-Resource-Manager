@@ -10,11 +10,23 @@ function deleteErrorIsOffline(reason) {
   return String(reason || '').indexOf('未连接') >= 0;
 }
 
+function deleteErrorIsInUse(reason) {
+  const text = String(reason || '');
+  return text.indexOf('正在被占用') >= 0
+    || text.indexOf('0x80270028') >= 0
+    || text.indexOf('WinError 32') >= 0
+    || text.indexOf('另一个程序正在使用') >= 0;
+}
+
 /** 删除失败时弹出补救选择；retry(ids, mode) 由调用方给出对应端点的调用方式。 */
 function showDeleteFallback(root, ids, reason, retry, onSuccess) {
   if (!ids || !ids.length) return;
   if (deleteErrorIsOffline(reason)) {
     alert('删除失败：' + reason + '\n\n该磁盘当前未连接，请先连接磁盘后重试。');
+    return;
+  }
+  if (deleteErrorIsInUse(reason)) {
+    alert('删除失败：' + reason + '\n\n请先关闭正在播放的视频、转码任务或其他占用该文件的程序后重试。');
     return;
   }
   const what = ids.length === 1 ? '该文件' : '选中的 ' + ids.length + ' 个';
@@ -157,6 +169,35 @@ const PTRPageMixin = {
   },
 };
 
+/* ========== 媒体库模块级视图状态（跨路由保留） ========== */
+let _unitsViewMode = localStorage.getItem('units_view_mode') || 'flat'; // 'flat' | 'tree'
+let _treeCache = null;
+let _treeCacheServer = '';
+let _treeCurrentStack = []; // [{ rootId, rootName, path, label }]
+
+/* 将 /api/units 列表按 library_root_name 分组，并尽量保留已有的折叠状态 */
+function _groupUnitsByRoot(units, prevRoots) {
+  const openMap = {};
+  if (Array.isArray(prevRoots)) {
+    for (const g of prevRoots) openMap[g.name] = g.open;
+  }
+  const map = {};
+  for (const u of units || []) {
+    const key = u.library_root_name || '其他';
+    if (!map[key]) {
+      map[key] = {
+        name: key,
+        volumePresent: u.volume_present !== false,
+        units: [],
+        open: Object.prototype.hasOwnProperty.call(openMap, key) ? openMap[key] : true,
+      };
+    }
+    if (u.volume_present === false) map[key].volumePresent = false;
+    map[key].units.push(u);
+  }
+  return Object.values(map);
+}
+
 /* ========== Units Page ========== */
 const UnitsPage = {
   mixins: [PTRPageMixin],
@@ -174,87 +215,169 @@ const UnitsPage = {
         </div>
       </template>
       <template v-else>
-        <!-- 搜索：文件夹太多时靠滚动找不到（实测报障），支持单元名与所在路径 -->
-        <div class="search-bar units-search">
-          <span class="mdi mdi-magnify"></span>
-          <input v-model="searchQuery" type="text" class="search-input"
-            placeholder="搜索单元名或路径（如日期文件夹）...">
-          <button v-if="searchQuery" class="search-clear" @click="searchQuery = ''">
-            <span class="mdi mdi-close"></span></button>
+        <!-- 搜索 + 视图切换（全部平铺 / 按目录） -->
+        <div class="units-toolbar">
+          <div class="search-bar units-search">
+            <span class="mdi mdi-magnify"></span>
+            <input v-model="searchQuery" type="text" class="search-input"
+              placeholder="搜索单元名或路径（如日期文件夹）...">
+            <button v-if="searchQuery" class="search-clear" @click="searchQuery = ''">
+              <span class="mdi mdi-close"></span></button>
+          </div>
+          <div class="view-mode-switch" role="tablist" aria-label="浏览模式">
+            <button type="button" class="view-mode-btn" :class="{ active: viewMode === 'flat' }"
+              data-view-mode="flat" @click="setViewMode('flat')">平铺</button>
+            <button type="button" class="view-mode-btn" :class="{ active: viewMode === 'tree' }"
+              data-view-mode="tree" @click="setViewMode('tree')">按目录</button>
+          </div>
         </div>
-        <div v-if="searching" class="search-summary">
+        <div v-if="searching && viewMode === 'flat'" class="search-summary">
           找到 {{ matchedUnitCount }} 个单元
         </div>
-        <div v-if="searching && matchedUnitCount === 0" class="empty-state">
+        <div v-if="searching && viewMode === 'flat' && matchedUnitCount === 0" class="empty-state">
           <span class="mdi mdi-magnify-close"></span>
           <p>没有匹配的单元<br>试试更短的关键词，或搜索路径里的日期文件夹</p>
         </div>
-        <div v-for="{ group, units } in displayedGroups" :key="group.name" class="root-group"
-          :data-root="group.name">
-          <div class="root-header" @click="toggleRoot(group)">
-            <span class="mdi mdi-folder"></span>
-            <h3>{{ group.name }}</h3>
-            <span class="count">{{ units.length }} 个单元</span>
-            <span class="mdi mdi-chevron-down mdi-chevron" :class="{ open: group.open || searching }"></span>
-          </div>
-          <div v-if="group.open || searching" class="root-units">
-            <div class="sort-bar">
-              <span class="spacer"></span>
-              <button class="sort-btn" :class="{ active: sortBy === 'size' }" @click.stop="setSort('size')">
-                <span class="mdi" :class="sortIcon('size')"></span> 大小
+
+        <!-- 按目录浏览模式 -->
+        <template v-if="viewMode === 'tree' && !searching">
+          <div v-if="treeLoading" class="loading-dots"><span></span><span></span><span></span></div>
+          <template v-else>
+            <div v-if="treeStack.length > 0" class="tree-breadcrumb">
+              <button type="button" class="crumb-btn" @click="jumpTreeRoot()">
+                <span class="mdi mdi-home-outline"></span> 根目录
               </button>
-              <button class="sort-btn" :class="{ active: sortBy === 'date' }" @click.stop="setSort('date')">
-                <span class="mdi" :class="sortIcon('date')"></span> 日期
-              </button>
+              <template v-for="(crumb, idx) in treeStack" :key="crumb.path">
+                <span class="crumb-sep">/</span>
+                <button type="button" class="crumb-btn"
+                  :class="{ current: idx === treeStack.length - 1 }"
+                  @click="jumpTreeTo(idx)">{{ crumb.label }}</button>
+              </template>
             </div>
-            <div class="unit-grid">
-              <div v-for="u in units" :key="u.id" class="unit-card"
-                :data-unit-id="u.id">
-                <div class="cover">
-                  <img v-if="u.cover_file_id" :src="coverUrl(u.cover_file_id)" loading="lazy" decoding="async" :alt="u.name"
-                    @load="onCoverLoad(u.id)" @error="onCoverError(u.id)">
-                  <span v-if="!u.cover_file_id || coverFailed[u.id]" class="mdi mdi-folder-image"></span>
-                </div>
-                <div class="info">
-                  <div class="info-row">
-                    <div class="info-text">
-                      <div class="name"><span v-if="u.is_starred" class="star-icon">⭐ </span>{{ u.name }}</div>
-                      <div class="meta">{{ u.file_count }} 个文件 · {{ formatSize(u.total_size) }}</div>
-                      <time v-if="u.content_modified_at || u.created_at" class="card-date" :datetime="u.content_modified_at || u.created_at">{{ formatDate(u.content_modified_at || u.created_at) }}</time>
-                      <div v-if="searching" class="unit-path" :title="u.path">{{ parentPath(u) }}</div>
+
+            <div v-for="section in displayedTreeSections" :key="section.key" class="root-group"
+              :data-root="section.name">
+              <div class="root-header" @click="toggleTreeSection(section)">
+                <span class="mdi mdi-folder-multiple-outline"></span>
+                <h3>{{ section.name }}<span v-if="section.volumePresent === false" class="offline-badge">离线</span></h3>
+                <span class="count">{{ section.categories.length }} 目录 · {{ section.units.length }} 单元</span>
+                <span v-if="treeStack.length === 0" class="mdi mdi-chevron-down mdi-chevron"
+                  :class="{ open: section.open }"></span>
+              </div>
+              <div v-if="section.open || treeStack.length > 0" class="root-units">
+                <div class="unit-grid">
+                  <div v-for="cat in section.categories" :key="cat.path" class="category-card"
+                    :data-cat-path="cat.path" @click="enterCategory(section.rootId, section.rootName, cat)">
+                    <div class="cover category-cover">
+                      <img v-if="cat.cover_file_id" :src="coverUrl(cat.cover_file_id)" loading="lazy" decoding="async" :alt="cat.display_name">
+                      <span v-else class="mdi mdi-folder-outline cat-fallback-icon"></span>
+                      <span class="cat-badge"><span class="mdi mdi-folder"></span> {{ cat.unit_count }}</span>
                     </div>
-                    <button class="card-more" @click.stop="$root.showSheet(u.name, [
-                      { label: u.is_starred ? '取消收藏' : '收藏', icon: u.is_starred ? 'mdi-star-off' : 'mdi-star-outline',
-                        action: () => toggleStar(u) },
-                      { label: '重命名显示名', icon: 'mdi-rename-outline',
-                        action: () => renameUnit(u) },
-                      { label: '合并到其他单元…', icon: 'mdi-call-merge',
-                        action: () => openMergeSheet(u) },
-                      { label: '拆分为子单元', icon: 'mdi-call-split',
-                        action: () => splitUnit(u) },
-                      { label: '移出媒体库（保留文件）', icon: 'mdi-eye-off-outline',
-                        action: () => excludeUnit(u) },
-                      { label: '删除文件夹', icon: 'mdi-delete-outline', danger: true,
-                        action: () => deleteUnit(u) }
-                    ])" title="更多操作"><span class="mdi mdi-dots-horizontal"></span></button>
+                    <div class="info">
+                      <div class="info-row">
+                        <div class="info-text">
+                          <div class="name">{{ cat.display_name }}<span v-if="cat.rule_type === 'force_container'" class="rule-badge">拆分</span><span v-if="cat.volume_present === false" class="offline-badge">离线</span></div>
+                          <div class="meta">{{ cat.unit_count }} 个单元 · {{ cat.total_files }} 个文件<span v-if="cat.total_size"> · {{ formatSize(cat.total_size) }}</span></div>
+                        </div>
+                        <button class="card-more" @click.stop="openCategoryMenu(cat)" title="目录规则">
+                          <span class="mdi mdi-dots-horizontal"></span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div v-for="u in section.units" :key="u.id" class="unit-card"
+                    :data-unit-id="u.id">
+                    <div class="cover">
+                      <img v-if="u.cover_file_id" :src="coverUrl(u.cover_file_id)" loading="lazy" decoding="async" :alt="u.name"
+                        @load="onCoverLoad(u.id)" @error="onCoverError(u.id)">
+                      <span v-if="!u.cover_file_id || coverFailed[u.id]" class="mdi mdi-folder-image"></span>
+                    </div>
+                    <div class="info">
+                      <div class="info-row">
+                        <div class="info-text">
+                          <div class="name"><span v-if="u.is_starred" class="star-icon">⭐ </span>{{ u.name }}<span v-if="u.is_loose" class="loose-badge">散落</span><span v-if="u.volume_present === false" class="offline-badge">离线</span></div>
+                          <div class="meta">{{ u.file_count }} 个文件 · {{ formatSize(u.total_size) }}</div>
+                          <time v-if="u.content_modified_at || u.created_at" class="card-date" :datetime="u.content_modified_at || u.created_at">{{ formatDate(u.content_modified_at || u.created_at) }}</time>
+                        </div>
+                        <button class="card-more" @click.stop="openUnitMenu(u)" title="更多操作"><span class="mdi mdi-dots-horizontal"></span></button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </template>
+
+        <!-- 全部平铺模式（搜索时也走平铺，跨层级即时命中） -->
+        <template v-else>
+          <div v-for="{ group, units } in displayedGroups" :key="group.name" class="root-group"
+            :data-root="group.name">
+            <div class="root-header" @click="toggleRoot(group)">
+              <span class="mdi mdi-folder"></span>
+              <h3>{{ group.name }}<span v-if="group.volumePresent === false" class="offline-badge">离线</span></h3>
+              <span class="count">{{ units.length }} 个单元</span>
+              <span class="mdi mdi-chevron-down mdi-chevron" :class="{ open: group.open || searching }"></span>
+            </div>
+            <div v-if="group.open || searching" class="root-units">
+              <div class="sort-bar">
+                <span class="spacer"></span>
+                <button class="sort-btn" :class="{ active: sortBy === 'size' }" @click.stop="setSort('size')">
+                  <span class="mdi" :class="sortIcon('size')"></span> 大小
+                </button>
+                <button class="sort-btn" :class="{ active: sortBy === 'date' }" @click.stop="setSort('date')">
+                  <span class="mdi" :class="sortIcon('date')"></span> 日期
+                </button>
+              </div>
+              <div class="unit-grid">
+                <div v-for="u in units" :key="u.id" class="unit-card"
+                  :data-unit-id="u.id">
+                  <div class="cover">
+                    <img v-if="u.cover_file_id" :src="coverUrl(u.cover_file_id)" loading="lazy" decoding="async" :alt="u.name"
+                      @load="onCoverLoad(u.id)" @error="onCoverError(u.id)">
+                    <span v-if="!u.cover_file_id || coverFailed[u.id]" class="mdi mdi-folder-image"></span>
+                  </div>
+                  <div class="info">
+                    <div class="info-row">
+                      <div class="info-text">
+                        <div class="name"><span v-if="u.is_starred" class="star-icon">⭐ </span>{{ u.name }}<span v-if="u.is_loose" class="loose-badge">散落</span><span v-if="u.volume_present === false" class="offline-badge">离线</span></div>
+                        <div v-if="u.relative_dir" class="unit-rel-path" :title="u.path">{{ u.relative_dir }}</div>
+                        <div class="meta">{{ u.file_count }} 个文件 · {{ formatSize(u.total_size) }}</div>
+                        <time v-if="u.content_modified_at || u.created_at" class="card-date" :datetime="u.content_modified_at || u.created_at">{{ formatDate(u.content_modified_at || u.created_at) }}</time>
+                        <div v-if="searching && !u.relative_dir" class="unit-path" :title="u.path">{{ parentPath(u) }}</div>
+                      </div>
+                      <button class="card-more" @click.stop="openUnitMenu(u)" title="更多操作"><span class="mdi mdi-dots-horizontal"></span></button>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
+        </template>
       </template>
     </div>
   `,
   props: ['serverUrl'],
   emits: ['loading'],
-  data() { return {
-    loading: true, roots: [], coverFailed: {},
-    searchQuery: '',
-    sortBy: localStorage.getItem('unit_sort_by') || 'name',
-    sortOrder: localStorage.getItem('unit_sort_order') || 'asc',
-    refreshing: false,
-  }},
+  data() {
+    const hasCache = Array.isArray(_unitsCache) && _unitsCacheServer === this.serverUrl;
+    const hasTreeCache = Array.isArray(_treeCache) && _treeCacheServer === this.serverUrl;
+    return {
+      loading: !hasCache,
+      roots: hasCache ? _unitsCache : [],
+      coverFailed: {},
+      searchQuery: '',
+      sortBy: localStorage.getItem('unit_sort_by') || 'name',
+      sortOrder: localStorage.getItem('unit_sort_order') || 'asc',
+      refreshing: false,
+      viewMode: _unitsViewMode,
+      treeLoading: false,
+      treeRoots: hasTreeCache ? _treeCache : [],
+      treeStack: _treeCurrentStack.slice(),
+      treeOpenMap: {},
+    };
+  },
   computed: {
     query() { return this.searchQuery.trim().toLowerCase(); },
     searching() { return this.query.length > 0; },
@@ -266,6 +389,35 @@ const UnitsPage = {
     /** 搜索命中的单元总数（跨分组）；未搜索时就是全部 */
     matchedUnitCount() {
       return this.displayedGroups.reduce((n, entry) => n + entry.units.length, 0);
+    },
+    displayedTreeSections() {
+      if (!this.treeRoots.length) return [];
+      if (this.treeStack.length === 0) {
+        return this.treeRoots.map(r => ({
+          key: 'root-' + r.id,
+          rootId: r.id,
+          rootName: r.name,
+          name: r.name,
+          volumePresent: r.volume_present !== false,
+          open: Object.prototype.hasOwnProperty.call(this.treeOpenMap, 'root-' + r.id)
+            ? this.treeOpenMap['root-' + r.id] : true,
+          categories: r.categories || [],
+          units: this.sortedUnits(r.units || []),
+        }));
+      }
+      const cur = this.treeStack[this.treeStack.length - 1];
+      const found = this.findCategoryNode(cur.rootId, cur.path);
+      if (!found) return [];
+      return [{
+        key: 'cat-' + found.path,
+        rootId: cur.rootId,
+        rootName: cur.rootName,
+        name: found.display_name,
+        volumePresent: found.volume_present !== false,
+        open: true,
+        categories: found.categories || [],
+        units: this.sortedUnits(found.units || []),
+      }];
     },
   },
   methods: {
@@ -288,24 +440,154 @@ const UnitsPage = {
       const cut = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
       return cut > 0 ? p.slice(0, cut) : p;
     },
+    setViewMode(mode) {
+      if (mode !== 'flat' && mode !== 'tree') return;
+      this.viewMode = mode;
+      _unitsViewMode = mode;
+      localStorage.setItem('units_view_mode', mode);
+      if (mode === 'tree') {
+        this.loadTree(false);
+      }
+    },
+    async loadTree(force) {
+      if (!force && Array.isArray(_treeCache) && _treeCacheServer === this.serverUrl && this.treeRoots.length) {
+        return;
+      }
+      this.treeLoading = !this.treeRoots.length;
+      try {
+        const data = await api(this.serverUrl, '/api/units/tree');
+        if (this._unmounted) return;
+        this.treeRoots = data.roots || [];
+        _treeCache = this.treeRoots;
+        _treeCacheServer = this.serverUrl;
+        if (this.treeStack.length > 0) {
+          const last = this.treeStack[this.treeStack.length - 1];
+          if (!this.findCategoryNode(last.rootId, last.path)) {
+            this.treeStack = [];
+            _treeCurrentStack = [];
+          }
+        }
+      } catch (e) {
+        // 保留旧缓存
+      } finally {
+        this.treeLoading = false;
+      }
+    },
+    findCategoryNode(rootId, targetPath) {
+      const root = this.treeRoots.find(r => r.id === rootId);
+      if (!root) return null;
+      const walk = (list) => {
+        for (const node of list || []) {
+          if (node.path === targetPath) return node;
+          const hit = walk(node.categories);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return walk(root.categories);
+    },
+    toggleTreeSection(section) {
+      if (this.treeStack.length > 0) return;
+      this.treeOpenMap[section.key] = !section.open;
+    },
+    enterCategory(rootId, rootName, cat) {
+      const next = this.treeStack.concat([{
+        rootId,
+        rootName,
+        path: cat.path,
+        label: cat.display_name,
+      }]);
+      this.treeStack = next;
+      _treeCurrentStack = next.slice();
+    },
+    jumpTreeRoot() {
+      this.treeStack = [];
+      _treeCurrentStack = [];
+    },
+    jumpTreeTo(idx) {
+      const next = this.treeStack.slice(0, idx + 1);
+      this.treeStack = next;
+      _treeCurrentStack = next.slice();
+    },
+    openCategoryMenu(cat) {
+      const items = [
+        { label: '锁定为整单元（合并其下子目录）', icon: 'mdi-folder-zip-outline',
+          action: () => this.applyFolderRule(cat.path, 'force_unit') },
+        { label: '保持为分类目录（禁止自动合并）', icon: 'mdi-folder-multiple-outline',
+          action: () => this.applyFolderRule(cat.path, 'force_container') },
+      ];
+      if (cat.rule_type) {
+        items.push({ label: '恢复自动识别', icon: 'mdi-restore',
+          action: () => this.clearFolderRule(cat.path) });
+      }
+      this.$root.showSheet(cat.display_name, items);
+    },
+    openUnitMenu(u) {
+      const items = [
+        { label: u.is_starred ? '取消收藏' : '收藏', icon: u.is_starred ? 'mdi-star-off' : 'mdi-star-outline',
+          action: () => this.toggleStar(u) },
+        { label: '重命名显示名', icon: 'mdi-rename-outline',
+          action: () => this.renameUnit(u) },
+        { label: '合并到其他单元…', icon: 'mdi-call-merge',
+          action: () => this.openMergeSheet(u) },
+        { label: '拆分为子单元', icon: 'mdi-call-split',
+          action: () => this.splitUnit(u) },
+      ];
+      if (!u.is_loose) {
+        items.push({ label: '拆分为分类目录（按子目录识别）', icon: 'mdi-folder-open-outline',
+          action: () => this.applyFolderRule(u.path, 'force_container') });
+      }
+      if (u.rule_type) {
+        items.push({ label: '恢复自动识别', icon: 'mdi-restore',
+          action: () => this.clearFolderRule(u.path) });
+      }
+      items.push(
+        { label: '移出媒体库（保留文件）', icon: 'mdi-eye-off-outline',
+          action: () => this.excludeUnit(u) },
+        { label: u.is_loose ? '删除本层散落文件' : '删除文件夹', icon: 'mdi-delete-outline', danger: true,
+          action: () => this.deleteUnit(u) },
+      );
+      this.$root.showSheet(u.name, items);
+    },
+    async applyFolderRule(folderPath, ruleType) {
+      const tip = ruleType === 'force_unit'
+        ? '将该目录及其全部子目录锁定为同一个资源单元并重新扫描？'
+        : '将该目录保持为分类目录（不再自动合并子目录）并重新扫描？';
+      if (!confirm(tip)) return;
+      try {
+        const res = await api(this.serverUrl, '/api/units/folder-rules', {
+          method: 'POST',
+          body: JSON.stringify({ path: folderPath, rule_type: ruleType }),
+        });
+        if (this.$root.toast) this.$root.toast(res.message || '规则已保存');
+        await this.refresh();
+      } catch (e) {
+        alert('设置目录规则失败: ' + e.message);
+      }
+    },
+    async clearFolderRule(folderPath) {
+      if (!confirm('恢复该目录为自动识别并重新扫描？')) return;
+      try {
+        const res = await api(this.serverUrl, '/api/units/folder-rules', {
+          method: 'DELETE',
+          body: JSON.stringify({ path: folderPath }),
+        });
+        if (this.$root.toast) this.$root.toast(res.message || '已恢复自动识别');
+        await this.refresh();
+      } catch (e) {
+        alert('恢复自动识别失败: ' + e.message);
+      }
+    },
     openUnit(id) {
       const main = document.querySelector('.app-main');
       if (main) _unitsScrollTop = main.scrollTop;
-      // 保存第一个可见单元的 id 作为锚点
-      const cards = document.querySelectorAll('.unit-card');
-      for (const card of cards) {
-        const rect = card.getBoundingClientRect();
-        if (rect.bottom > 80) {
-          const onclick = card.getAttribute('onclick') || '';
-          const m = onclick.match(/'\/units\/(\d+)'/);
-          if (m) { _fileScrollAnchor = parseInt(m[1]); break; }
-        }
-      }
       this.$router.push('/units/' + id);
     },
     toggleRoot(group) { group.open = !group.open; },
     coverUrl(fid) { return fid ? mediaUrl(this.serverUrl, '/api/files/' + fid + '/thumbnail') : ''; },
-    onCoverLoad(id) { this.coverFailed[id] = false; },
+    onCoverLoad(id) {
+      if (this.coverFailed[id]) delete this.coverFailed[id];
+    },
     onCoverError(id) { this.coverFailed[id] = true; },
     formatSize(bytes) {
       if (!bytes) return '';
@@ -330,19 +612,25 @@ const UnitsPage = {
           const ui = this.roots[ri].units.indexOf(unit);
           if (ui >= 0) this.roots[ri].units[ui] = { ...unit };
         }
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
       } catch (e) { alert('操作失败: ' + e.message); }
     },
 
-    /** 删除整个文件夹（资源单元）：移至回收站 + 删库记录，与桌面端一致。 */
+    /** 删除整个文件夹（资源单元）或散落文件：移至回收站 + 删库记录，与桌面端一致。 */
     async deleteUnit(unit) {
-      let msg = '确定将文件夹「' + unit.name + '」移至回收站？';
-      if (unit.file_count > 0) msg += '\n\n该文件夹包含 ' + unit.file_count + ' 个文件。';
+      let msg = unit.is_loose
+        ? '确定仅将「' + unit.name + '」本层的 ' + (unit.file_count || 0) + ' 个散落文件移至回收站？\n\n（所有子文件夹将被完整保留）'
+        : '确定将文件夹「' + unit.name + '」移至回收站？';
+      if (!unit.is_loose && unit.file_count > 0) msg += '\n\n该文件夹包含 ' + unit.file_count + ' 个文件。';
       msg += '\n（文件进入系统回收站，可手动恢复）';
       if (!confirm(msg)) return;
       const drop = () => {
         for (const g of this.roots) g.units = g.units.filter(x => x.id !== unit.id);
         // 组内清空后整组消失，避免留下一个空标题
         this.roots = this.roots.filter(g => g.units.length > 0);
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
       };
       try {
         await api(this.serverUrl, '/api/units/' + unit.id, { method: 'DELETE' });
@@ -367,6 +655,8 @@ const UnitsPage = {
         });
         unit.name = trimmed;
         this.roots = this.roots.map(g => ({ ...g, units: [...g.units] }));
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
       } catch (e) { alert('重命名失败: ' + e.message); }
     },
 
@@ -376,6 +666,8 @@ const UnitsPage = {
         await api(this.serverUrl, '/api/units/' + unit.id + '/exclude', { method: 'POST' });
         for (const g of this.roots) g.units = g.units.filter(x => x.id !== unit.id);
         this.roots = this.roots.filter(g => g.units.length > 0);
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
       } catch (e) { alert('移出失败: ' + e.message); }
     },
 
@@ -460,66 +752,94 @@ const UnitsPage = {
       this.refreshing = true;
       try {
         const data = await api(this.serverUrl, '/api/units');
-        const units = data.units || [];
-        const map = {};
-        for (const u of units) {
-          const key = u.library_root_name || '其他';
-          if (!map[key]) map[key] = { name: key, units: [], open: true };
-          map[key].units.push(u);
+        this.roots = _groupUnitsByRoot(data.units || [], this.roots);
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
+        _treeCache = null;
+        if (this.viewMode === 'tree') {
+          await this.loadTree(true);
         }
-        this.roots = Object.values(map);
       } catch(e) {
         // 刷新失败，保持当前数据
       } finally {
         this.refreshing = false;
       }
     },
-  },
-  async mounted() {
-    this.$emit('loading', true);
-    try {
-      const data = await api(this.serverUrl, '/api/units');
-      const units = data.units || [];
-      // Group by library_root_name
-      const map = {};
-      for (const u of units) {
-        const key = u.library_root_name || '其他';
-        if (!map[key]) map[key] = { name: key, units: [], open: true };
-        map[key].units.push(u);
-      }
-      this.roots = Object.values(map);
-    } catch(e) {
-      this.roots = [];
-    } finally {
-      this.loading = false;
-      this.$emit('loading', false);
+    _bindScrollAndGestures() {
       // 双重 $nextTick 确保 DOM 布局完成后恢复滚动位置
       this.$nextTick(() => this.$nextTick(() => {
+        if (this._unmounted) return;
         if (_unitsScrollTop > 0) {
+          const target = _unitsScrollTop;
+          _unitsScrollTop = 0;
           const main = document.querySelector('.app-main');
           if (main) {
-            main.scrollTop = _unitsScrollTop;
+            main.scrollTop = target;
             requestAnimationFrame(() => {
-              if (main.scrollTop < _unitsScrollTop) main.scrollTop = _unitsScrollTop;
+              if (!this._unmounted && main.scrollTop < target) main.scrollTop = target;
             });
           }
-          _unitsScrollTop = 0;
         }
       }));
       this.$nextTick(() => {
+        if (this._unmounted) return;
         // 下拉刷新：竖直锁定 + 松手判定 + 跟手指示器（报告 §1 优化5 / §3 优化3）
         this._attachPTR();
         // 单击打开：touchend 直判，规避 iOS 10+ 忽略 user-scalable=no 造成的
         // 双击缩放歧义/点击延迟；位移、时长、多指三重过滤与滑动/长按不冲突
-        this._tapDestroy = Gesture.attachFastTap(this.$el, {
-          selector: '.unit-card',
-          exclude: 'button, a, input, select, textarea',
-          onTap: (el) => this.openUnit(parseInt(el.dataset.unitId, 10)),
-        });
+        if (!this._tapDestroy && this.$el) {
+          this._tapDestroy = Gesture.attachFastTap(this.$el, {
+            selector: '.unit-card',
+            exclude: 'button, a, input, select, textarea',
+            onTap: (el) => this.openUnit(parseInt(el.dataset.unitId, 10)),
+          });
+        }
       });
+    },
+  },
+  async mounted() {
+    this._unmounted = false;
+    const hasCache = !this.loading && this.roots.length > 0;
+    if (hasCache) {
+      // 命中缓存：首帧即渲染完整列表，立即可滚动且不经历 loading-dots 高度坍塌（避免 iOS 滚动冻结）
+      this._bindScrollAndGestures();
+      if (this.viewMode === 'tree') {
+        this.loadTree(true);
+      }
+      try {
+        const data = await api(this.serverUrl, '/api/units');
+        if (this._unmounted) return;
+        this.roots = _groupUnitsByRoot(data.units || [], this.roots);
+        _unitsCache = this.roots;
+        _unitsCacheServer = this.serverUrl;
+      } catch (e) {
+        // 后台静默刷新失败时保留缓存列表
+      }
+      return;
+    }
+
+    this.$emit('loading', true);
+    try {
+      const data = await api(this.serverUrl, '/api/units');
+      if (this._unmounted) return;
+      this.roots = _groupUnitsByRoot(data.units || [], this.roots);
+      _unitsCache = this.roots;
+      _unitsCacheServer = this.serverUrl;
+    } catch(e) {
+      if (this._unmounted) return;
+      this.roots = [];
+    } finally {
+      if (this._unmounted) return;
+      this.loading = false;
+      this.$emit('loading', false);
+      if (this.viewMode === 'tree') {
+        this.loadTree(true);
+      }
+      this._bindScrollAndGestures();
     }
   },
   beforeUnmount() {
+    this._unmounted = true;
     if (this._ptrDestroy) { this._ptrDestroy(); this._ptrDestroy = null; }
     if (this._tapDestroy) { this._tapDestroy(); this._tapDestroy = null; }
   }
@@ -562,6 +882,17 @@ const UnitFilesPage = {
           <input v-model="searchQuery" type="text" placeholder="搜索文件名..." class="search-input">
           <button v-if="searchQuery" class="search-clear" @click="searchQuery = ''"><span class="mdi mdi-close"></span></button>
         </div>
+        <div class="subdir-filter-bar" v-if="subDirs.length >= 2">
+          <button type="button" class="subdir-chip" :class="{ active: activeSubdir === null }"
+            data-subdir="__all__" @click="selectSubdir(null)">
+            全部 ({{ files.length }})
+          </button>
+          <button type="button" v-for="sd in subDirs" :key="sd.key" class="subdir-chip"
+            :class="{ active: activeSubdir === sd.key }"
+            :data-subdir="sd.key" @click="selectSubdir(sd.key)">
+            {{ sd.label }} ({{ sd.count }})
+          </button>
+        </div>
         <div class="tag-filter-bar" v-if="allTags.length > 0">
           <button v-for="t in allTags" :key="t.id" class="tag-chip"
             :class="{ active: activeTagIds.includes(t.id) }"
@@ -571,7 +902,7 @@ const UnitFilesPage = {
           </button>
         </div>
         <div class="feed-grid">
-          <div v-for="f in sortedFiles" :key="f.id" class="feed-item"
+          <div v-for="f in visibleFiles" :key="f.id" class="feed-item"
             :class="{ selected: selectMode && selectedIds.has(f.id) }"
             :data-file-id="f.id">
             <div class="thumb-wrap">
@@ -607,6 +938,11 @@ const UnitFilesPage = {
               </div>
             </div>
           </div>
+        </div>
+        <div v-if="hasMoreFiles" class="load-more-bar" ref="loadMoreSentinel">
+          <button type="button" class="btn btn-secondary load-more-btn" @click="loadMoreFiles">
+            加载更多（还有 {{ sortedFiles.length - visibleFiles.length }} 个）
+          </button>
         </div>
       </template>
 
@@ -649,6 +985,7 @@ const UnitFilesPage = {
   emits: ['loading'],
   data() { return {
     loading: true, unitName: '', files: [], loaded: new Set(), errored: new Set(),
+    subDirs: [], activeSubdir: null, renderLimit: 120,
     sortBy: localStorage.getItem('file_sort_by') || 'name',
     sortOrder: localStorage.getItem('file_sort_order') || 'asc',
     searchQuery: '',
@@ -669,6 +1006,9 @@ const UnitFilesPage = {
     },
     filteredFiles() {
       let result = this.files;
+      if (this.activeSubdir !== null) {
+        result = result.filter(f => (f.sub_dir || '') === this.activeSubdir);
+      }
       if (this.searchQuery) {
         const q = this.searchQuery.toLowerCase();
         result = result.filter(f => f.filename.toLowerCase().includes(q));
@@ -693,6 +1033,29 @@ const UnitFilesPage = {
         });
       }
       return arr;
+    },
+    visibleFiles() {
+      return this.sortedFiles.slice(0, this.renderLimit);
+    },
+    hasMoreFiles() {
+      return this.sortedFiles.length > this.visibleFiles.length;
+    },
+  },
+  watch: {
+    searchQuery() { this.renderLimit = 120; },
+    activeSubdir() { this.renderLimit = 120; },
+    sortBy() { this.renderLimit = 120; },
+    sortOrder() { this.renderLimit = 120; },
+    '$route.params.id'(newId, oldId) {
+      if (!newId || newId === oldId) return;
+      this.activeSubdir = null;
+      this.searchQuery = '';
+      this.activeTagIds = [];
+      this.renderLimit = 120;
+      this.loading = true;
+      this.loadFiles(newId).catch(() => { this.files = []; }).finally(() => {
+        if (!this._unmounted) this.loading = false;
+      });
     },
   },
   methods: {
@@ -883,10 +1246,18 @@ const UnitFilesPage = {
       if (this.sortBy !== field) return 'mdi-unfold-more-horizontal';
       return this.sortOrder === 'asc' ? 'mdi-sort-ascending' : 'mdi-sort-descending';
     },
+    selectSubdir(key) {
+      this.activeSubdir = key;
+      this.renderLimit = 120;
+    },
+    loadMoreFiles() {
+      this.renderLimit += 120;
+    },
     toggleTag(tagId) {
       const idx = this.activeTagIds.indexOf(tagId);
       if (idx >= 0) this.activeTagIds.splice(idx, 1);
       else this.activeTagIds.push(tagId);
+      this.renderLimit = 120;
     },
     async refresh() {
       if (this.refreshing) return;
@@ -908,6 +1279,10 @@ const UnitFilesPage = {
       ]);
       this.unitName = data.unit_name || '';
       this.files = data.files || [];
+      this.subDirs = Array.isArray(data.sub_dirs) ? data.sub_dirs : [];
+      if (this.activeSubdir !== null && !this.subDirs.some(s => s.key === this.activeSubdir)) {
+        this.activeSubdir = null;
+      }
       this.allTags = tagsData.tags || [];
       this.tagMapping = Object.fromEntries(Object.entries(mapData.mappings || {})
         .map(([id, tags]) => [id, tags.map(tag => tag.id)]));
@@ -915,20 +1290,38 @@ const UnitFilesPage = {
     },
   },
   async mounted() {
+    this._unmounted = false;
+    if (!_fileScrollAnchor && _fileScrollTop === 0) {
+      const main = document.querySelector('.app-main');
+      if (main) main.scrollTop = 0;
+    }
     this.$emit('loading', true);
     try {
       const id = this.$route.params.id;
       await this.loadFiles(id);
     } catch(e) {
+      if (this._unmounted) return;
       this.files = [];
     } finally {
+      if (this._unmounted) return;
       this.loading = false;
       this.$emit('loading', false);
       // 恢复滚动位置：优先用文件 id 锚定，降级用像素值
       this.$nextTick(() => this.$nextTick(() => {
+        if (this._unmounted) return;
         _restoreFileScroll();
       }));
       this.$nextTick(() => {
+        if (this._unmounted) return;
+        if (this.hasMoreFiles && typeof IntersectionObserver !== 'undefined') {
+          this._moreObserver = new IntersectionObserver((entries) => {
+            if (entries.some(e => e.isIntersecting) && this.hasMoreFiles) {
+              this.loadMoreFiles();
+            }
+          }, { rootMargin: '200px' });
+          const sentinel = this.$refs.loadMoreSentinel;
+          if (sentinel) this._moreObserver.observe(sentinel);
+        }
         // 下拉刷新：竖直锁定 + 松手判定 + 跟手指示器（报告 §1 优化5 / §3 优化3）
         this._attachPTR();
         // 单击打开预览：同 UnitsPage 的 fast-tap 范式（touchend 直判，
@@ -952,6 +1345,8 @@ const UnitFilesPage = {
     }
   },
   beforeUnmount() {
+    this._unmounted = true;
+    if (this._moreObserver) { this._moreObserver.disconnect(); this._moreObserver = null; }
     if (this._ptrDestroy) { this._ptrDestroy(); this._ptrDestroy = null; }
     if (this._tapDestroy) { this._tapDestroy(); this._tapDestroy = null; }
     this.selectMode = false;
@@ -962,7 +1357,7 @@ const UnitFilesPage = {
 /* ========== Preview Page ========== */
 /* 浏览器通常无法原生解码的容器：命中后走服务端按需转码（MKV/AVI 等）。 */
 const UNSUPPORTED_VIDEO_EXTS = [
-  'mkv', 'avi', 'flv', 'ts', 'm2ts', 'vob', 'mpg', 'mpeg', 'wmv', 'asf', 'rmvb', 'rm', 'ogv',
+  'mkv', 'avi', 'flv', 'ts', 'mts', 'm2ts', 'vob', 'mpg', 'mpeg', 'wmv', 'asf', 'rmvb', 'rm', 'ogv',
 ];
 let _webmSupported = null;
 function _browserSupportsWebm() {
@@ -2010,9 +2405,19 @@ const PreviewPage = {
       document.addEventListener('mouseup', onUp);
     },
     /* ---- Navigation（横滑切文件的状态更新；触摸部分已上移至 _nav* 管线）---- */
+    _releaseVideo() {
+      const v = this.$refs.videoEl;
+      if (!v) return;
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch (e) {}
+    },
     _applyFile(newIndex) {
       const file = this.fileList[newIndex];
       if (!file) return false;
+      this._releaseVideo();
       this.fileIndex = newIndex;
       // Update back-button scroll anchor to this file
       _fileScrollAnchor = file.id;
@@ -2177,6 +2582,7 @@ const PreviewPage = {
     }
     if (this.hideTimer) clearTimeout(this.hideTimer);
     this._stopTranscodePoll();
+    this._releaseVideo();
     if (this._scrubRAF) cancelAnimationFrame(this._scrubRAF);
     if (this._scrubTimer) clearInterval(this._scrubTimer);
     if (this._barSeekTimer) clearTimeout(this._barSeekTimer);
@@ -4518,6 +4924,21 @@ const SettingsPage = {
           <span class="settings-val">{{ settings.thumbnail_cache_dir }} ·
             {{ settings.thumbnail_cache_files }} 个文件 · {{ fmtSize(settings.thumbnail_cache_bytes) }}</span>
         </div>
+        <div class="settings-row">
+          <span class="settings-key">转码缓存</span>
+          <span class="settings-val">
+            {{ settings.transcode_cache_files || 0 }} 个视频 · {{ fmtSize(settings.transcode_cache_bytes || 0) }} / 上限 {{ transcodeCacheCapLabel }}
+          </span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-key">转码缓存上限</span>
+          <span class="settings-val cache-cap-options">
+            <button v-for="opt in transcodeCacheOptions" :key="opt.value"
+                    :class="transcodeCacheMaxGb === opt.value ? 'btn btn-small btn-primary' : 'btn btn-small'"
+                    :disabled="transcodeCacheSaving"
+                    @click.stop="setTranscodeCacheCap(opt.value)">{{ opt.label }}</button>
+          </span>
+        </div>
         <div v-if="settings.data_root_status === 'missing_expected'" class="settings-row warn">
           <span class="mdi mdi-alert-outline"></span>
           <span>未找到数据盘（期望 {{ settings.expected_data_root || '未知' }}），当前是空库。
@@ -4535,6 +4956,9 @@ const SettingsPage = {
           </button>
           <button class="btn" @click="clearThumbCache">
             <span class="mdi mdi-delete-sweep-outline"></span> 清理缩略图缓存
+          </button>
+          <button class="btn" :disabled="transcodeCacheSaving" @click="clearTranscodeCache">
+            <span class="mdi mdi-movie-remove-outline"></span> 清理转码缓存
           </button>
           <button class="btn" @click="pickerMode = 'mark'">
             <span class="mdi mdi-folder-plus-outline"></span> 手动标记资源单元
@@ -4610,6 +5034,8 @@ const SettingsPage = {
     showPlayback: false,
     transcodeQuality: 1080,
     transcodeSaving: false,
+    transcodeCacheMaxGb: 5,
+    transcodeCacheSaving: false,
     // 标签管理（与桌面端同一能力）
     showTags: false,
     tagsLoading: false,
@@ -4631,6 +5057,19 @@ const SettingsPage = {
         { value: 1440, label: '1440p' },
         { value: 2160, label: '4K' },
       ];
+    },
+    transcodeCacheOptions() {
+      const opts = Array.isArray(this.settings.transcode_cache_gb_options) && this.settings.transcode_cache_gb_options.length
+        ? this.settings.transcode_cache_gb_options
+        : [0, 2, 5, 10, 20, 50];
+      return opts.map(v => {
+        const num = Number(v);
+        return { value: num, label: num <= 0 ? '不限' : num + ' GB' };
+      });
+    },
+    transcodeCacheCapLabel() {
+      const cap = Number(this.transcodeCacheMaxGb || 0);
+      return cap <= 0 ? '不限' : cap + ' GB';
     },
   },
   methods: {
@@ -4739,6 +5178,8 @@ const SettingsPage = {
         this.settings = await api(this.serverUrl, '/api/settings');
         const height = Number(this.settings.transcode_max_height);
         if (Number.isFinite(height)) this.transcodeQuality = height;
+        const maxGb = Number(this.settings.transcode_cache_max_gb);
+        if (Number.isFinite(maxGb)) this.transcodeCacheMaxGb = maxGb;
       } catch (e) { /* 旧版服务端无该端点 */ }
       try {
         // “关于”里要看版本/构建时间：平板上跑的包是不是旧的，一眼就能判断
@@ -4760,6 +5201,39 @@ const SettingsPage = {
         alert(res.message || '缩略图缓存已清理');
         await this.loadSettings();
       } catch (e) { alert('清理失败: ' + e.message); }
+    },
+    async setTranscodeCacheCap(value) {
+      if (this.transcodeCacheSaving || this.transcodeCacheMaxGb === value) return;
+      this.transcodeCacheSaving = true;
+      try {
+        const res = await api(this.serverUrl, '/api/settings/transcode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ max_cache_gb: value }),
+        });
+        this.transcodeCacheMaxGb = value;
+        this.settings.transcode_cache_max_gb = value;
+        if (res && res.message) this.migrateMsg = res.message;
+        await this.loadSettings();
+      } catch (e) {
+        alert('保存转码缓存上限失败: ' + e.message);
+      } finally {
+        this.transcodeCacheSaving = false;
+      }
+    },
+    async clearTranscodeCache() {
+      if (!confirm('清空转码缓存？下次播放非浏览器直放格式时会自动重新转码（不影响原视频）。')) return;
+      this.transcodeCacheSaving = true;
+      try {
+        const res = await api(this.serverUrl, '/api/settings/clear-transcode-cache', { method: 'POST' });
+        this.migrateMsg = (res && res.message) || '转码缓存已清理';
+        alert(this.migrateMsg);
+        await this.loadSettings();
+      } catch (e) {
+        alert('清理失败: ' + e.message);
+      } finally {
+        this.transcodeCacheSaving = false;
+      }
     },
     pickerTitle() {
       if (this.pickerMode === 'data') return '迁移数据到';

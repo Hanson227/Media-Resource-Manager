@@ -148,24 +148,34 @@ class ThumbnailGridModel(QAbstractListModel):
         self._sort_asc: bool = True
         self._tag_filter_ids: list[int] = []  # 选中的 tag_id 列表
         self._tag_mappings: dict[int, list[int]] = {}  # file_id → [tag_id, ...]
+        self._subdir_filter: Optional[str] = None  # None=全部, ""=本目录, 其他=相对子目录
 
-    def set_files(self, files: list) -> None:
+    def set_files(self, files: list, unit_path: str = "") -> None:
+        from app.core.tree_builder import compute_file_sub_dir
+
         self.beginResetModel()
         self._files = []
         self._full_files = []
         self._thumb_cache.clear()
         self._tag_mappings.clear()
+        self._subdir_filter = None
         file_ids = []
         for f in files:
             fid = f.id if hasattr(f, 'id') else f.get("id")
+            fpath = f.path if hasattr(f, 'id') else f.get("path", "")
             duration = getattr(f, "duration_ms", None) if hasattr(f, 'id') else f.get("duration_ms")
+            sub_dir = (
+                compute_file_sub_dir(fpath, unit_path)
+                if unit_path else ("" if hasattr(f, 'id') else f.get("sub_dir", ""))
+            )
             entry = (
                 {"id": f.id, "filename": f.filename, "path": f.path,
                  "media_type": f.media_type, "size_bytes": f.size_bytes,
                  "width": getattr(f, "width", None),
                  "height": getattr(f, "height", None),
-                 "duration_ms": duration}
-                if hasattr(f, 'id') else f
+                 "duration_ms": duration,
+                 "sub_dir": sub_dir}
+                if hasattr(f, 'id') else {**f, "sub_dir": sub_dir}
             )
             self._full_files.append(entry)
             if fid:
@@ -216,6 +226,8 @@ class ThumbnailGridModel(QAbstractListModel):
             filtered = [f for f in filtered if f.get("media_type") == "image"]
         elif self._media_filter == "video":
             filtered = [f for f in filtered if f.get("media_type") == "video"]
+        if self._subdir_filter is not None:
+            filtered = [f for f in filtered if f.get("sub_dir", "") == self._subdir_filter]
         # 标签筛选：选中的标签取 AND 交集
         if self._tag_filter_ids:
             filtered = [
@@ -231,6 +243,13 @@ class ThumbnailGridModel(QAbstractListModel):
             self._search_text = search_text
         if media_filter is not None:
             self._media_filter = media_filter
+        self.beginResetModel()
+        self._apply_filter_in_place()
+        self.endResetModel()
+
+    def set_subdir_filter(self, subdir: Optional[str]) -> None:
+        """按单元内相对子目录筛选文件（None=全部，''=本目录）。"""
+        self._subdir_filter = subdir
         self.beginResetModel()
         self._apply_filter_in_place()
         self.endResetModel()
@@ -334,6 +353,15 @@ class ThumbnailGridModel(QAbstractListModel):
 # 文件夹卡片模型
 # ============================================================
 
+def _short_date(iso_str: Optional[str]) -> str:
+    if not iso_str:
+        return ""
+    text = str(iso_str)
+    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+        return text[2:10]
+    return text[:10]
+
+
 class FolderCardModel(QAbstractListModel):
     def __init__(self, data: list[dict], parent=None) -> None:
         super().__init__(parent)
@@ -350,11 +378,19 @@ class FolderCardModel(QAbstractListModel):
         if row < 0 or row >= len(self._data):
             return None
         d = self._data[row]
+        raw_date = d.get("content_modified_at") or d.get("created_at") or ""
 
         if role == Qt.ItemDataRole.DisplayRole:
             return d["name"]
         if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{d['name']}\n{d['file_count']} 个文件\n共 {format_size(d['total_size'])}"
+            parts = [
+                d["name"],
+                f"{d['file_count']} 个文件",
+                f"共 {format_size(d['total_size'])}",
+            ]
+            if raw_date:
+                parts.append(f"日期: {str(raw_date)[:10]}")
+            return "\n".join(parts)
         if role == Qt.ItemDataRole.UserRole:
             return d["path"]
         if role == Qt.ItemDataRole.UserRole + 1:
@@ -362,7 +398,9 @@ class FolderCardModel(QAbstractListModel):
         if role == Qt.ItemDataRole.UserRole + 2:
             return "folder"
         if role == Qt.ItemDataRole.UserRole + 3:
-            return f"{d['file_count']} 个文件"
+            size_text = format_size(d.get("total_size", 0))
+            short_dt = _short_date(raw_date)
+            return f"{size_text} · {short_dt}" if short_dt else size_text
         if role == Qt.ItemDataRole.DecorationRole:
             return self._pixmaps.get(row)
         return None
@@ -431,6 +469,8 @@ class ThumbnailGridView(QListView):
         # ScrollPerPixel：连续平滑滚动；singleStep 设小让每齿移动更细腻
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(20)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._last_responsive_grid: Optional[tuple[int, int, int]] = None
 
         ts = config.thumbnail_max_size
         spacing = max(6, config.grid_spacing)
@@ -446,6 +486,53 @@ class ThumbnailGridView(QListView):
         self.customContextMenuRequested.connect(self._on_context_menu)
         self._saved_scroll = 0  # 返回文件夹卡片时恢复的滚动位置
         self._folder_card_scroll = 0  # 文件夹卡片视图的滚动位置（进入单元前保存）
+
+    # ---- 响应式网格计算 ----
+
+    def _compute_responsive_grid(self, avail_w: int, is_folder: bool) -> tuple[int, int, int]:
+        """根据可用宽度与目标缩略图尺寸计算 (cell_w, cell_h, eff_ts)。
+
+        预留 QListView padding 与垂直滚动条宽度（约 16px），避免恰好差几像素
+        触发 Qt IconMode 换行而留出大片右侧空白。
+        """
+        pad_w = 24 if is_folder else 28
+        pad_h = 52 if is_folder else 62
+        target_ts = max(96, int(self._config.thumbnail_max_size or 256))
+        target_cell_w = target_ts + pad_w
+        usable_w = max(1, int(avail_w) - 16)
+        cols = max(1, round(usable_w / target_cell_w))
+        if usable_w >= 320 and cols < 2:
+            cols = 2
+        cell_w = max(110, usable_w // cols)
+        eff_ts = max(80, cell_w - pad_w)
+        cell_h = eff_ts + pad_h
+        return (cell_w, cell_h, eff_ts)
+
+    def _update_responsive_grid(self) -> None:
+        if not self.isVisible():
+            return
+        vp_w = self.viewport().width()
+        if vp_w < 240:
+            return
+        is_folder = isinstance(self.model(), FolderCardModel)
+        grid = self._compute_responsive_grid(vp_w, is_folder)
+        if grid == self._last_responsive_grid:
+            return
+        self._last_responsive_grid = grid
+        cell_w, cell_h, eff_ts = grid
+        self._delegate.set_thumb_size(eff_ts)
+        self.setIconSize(QSize(eff_ts, eff_ts))
+        self.setGridSize(QSize(cell_w, cell_h))
+        self.doItemsLayout()
+        self.viewport().update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_grid()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_responsive_grid()
 
     # ---- 公开方法 ----
 
@@ -467,9 +554,12 @@ class ThumbnailGridView(QListView):
             self._saved_scroll = 0
         self.setModel(self._file_model)  # 恢复文件模型
         self._reconnect_selection_signals()
+        self._last_responsive_grid = None
         ts = self._config.thumbnail_max_size
+        self._delegate.set_thumb_size(ts)
         self.setIconSize(QSize(ts, ts))
         self.setGridSize(QSize(ts + 28, ts + 62))
+        self._update_responsive_grid()
         try:
             with DatabaseManager.session() as session:
                 files = q.get_files_by_unit(session, unit_id)
@@ -479,7 +569,7 @@ class ThumbnailGridView(QListView):
                 preferred_ms_map = (
                     q.get_best_face_frame_ms_map(session, video_ids) if video_ids else {}
                 )
-            self._file_model.set_files(files)
+            self._file_model.set_files(files, unit_path=unit_path)
             self._start_thumb_worker(unit_path, preferred_ms_map=preferred_ms_map)
             # 删除后刷新：恢复滚动位置
             if restore_scroll and self._saved_scroll > 0:
@@ -516,9 +606,12 @@ class ThumbnailGridView(QListView):
                 min(self._folder_card_scroll, self.verticalScrollBar().maximum())
             ))
 
+        self._last_responsive_grid = None
         ts = config.thumbnail_max_size
+        self._delegate.set_thumb_size(ts)
         self.setIconSize(QSize(ts, ts))
         self.setGridSize(QSize(ts + 24, ts + 52))
+        self._update_responsive_grid()
 
         cache_dir = config.thumbnail_cache_dir
         self._folder_worker = FolderPreviewWorker(unit_data, cache_dir, config)
@@ -531,6 +624,7 @@ class ThumbnailGridView(QListView):
         """运行期热更新配置（缩略图尺寸/画质/缓存目录/间距），无需重启。"""
         self._config = config
         self._file_model._config = config
+        self._last_responsive_grid = None
         self._delegate.set_thumb_size(config.thumbnail_max_size)
         ts = config.thumbnail_max_size
         spacing = max(6, config.grid_spacing)
@@ -540,6 +634,7 @@ class ThumbnailGridView(QListView):
         else:
             self.setGridSize(QSize(ts + 28, ts + 62))
         self.setSpacing(spacing)
+        self._update_responsive_grid()
         self.doItemsLayout()
         self.viewport().update()
 

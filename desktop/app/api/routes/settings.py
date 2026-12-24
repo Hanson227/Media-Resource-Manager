@@ -155,6 +155,7 @@ def get_settings(request: Request):
     port = int(getattr(cfg, "api_port", 0) or 0)
     urls = net_utils.lan_urls(host, port) if port else []
     caps = capabilities.detect(getattr(cfg, "face_model_dir", None))
+    tc_stats = transcode_svc.cache_stats(cfg)
 
     return schemas.SettingsResponse(
         profile=getattr(cfg, "profile", "full"),
@@ -177,6 +178,11 @@ def get_settings(request: Request):
         transcode_max_height=transcode_svc.normalize_max_height(
             getattr(cfg, "transcode_max_height", 1080), cfg),
         transcode_height_options=list(transcode_svc.TRANSCODE_HEIGHT_OPTIONS),
+        transcode_cache_dir=str(tc_stats["cache_dir"]),
+        transcode_cache_files=int(tc_stats["file_count"]),
+        transcode_cache_bytes=int(tc_stats["total_bytes"]),
+        transcode_cache_max_gb=float(tc_stats["max_gb"]),
+        transcode_cache_gb_options=list(transcode_svc.TRANSCODE_CACHE_GB_OPTIONS),
     )
 
 
@@ -452,32 +458,85 @@ def set_thumbnail_cache(body: schemas.ThumbnailCacheRequest, request: Request):
 @router.post("/transcode", response_model=schemas.StatusResponse)
 def set_transcode_quality(body: schemas.TranscodeQualityRequest,
                           request: Request):
-    """设置 Web 播放转码的画质（最大高度，0=原画）。
+    """设置 Web 播放转码画质与/或转码缓存容量上限（GB，0=不限）。
 
-    只写 config.json 并热更新运行态；正在跑的转码不受影响（缓存 key 带画质），
-    下一次播放/重转才会用新画质。
+    只写 config.json 并热更新运行态；正在跑的转码不受影响。
+    若调小了容量上限（>0），立即触发一次 LRU 淘汰。
     """
     cfg = _cfg(request)
     if cfg is None:
         raise HTTPException(status_code=500, detail="配置不可用")
-    height = int(body.max_height)
-    if height not in transcode_svc.TRANSCODE_HEIGHT_OPTIONS:
-        allowed = "/".join(str(h) for h in transcode_svc.TRANSCODE_HEIGHT_OPTIONS)
-        raise HTTPException(status_code=400,
-                            detail=f"不支持的画质：{height}（可选 {allowed}，0=原画）")
+    if body.max_height is None and body.max_cache_gb is None:
+        raise HTTPException(status_code=400, detail="至少需要提供 max_height 或 max_cache_gb")
 
-    new_cfg = cfg.with_updates(transcode_max_height=height)
+    updates = {}
+    parts = []
+    if body.max_height is not None:
+        height = int(body.max_height)
+        if height not in transcode_svc.TRANSCODE_HEIGHT_OPTIONS:
+            allowed = "/".join(str(h) for h in transcode_svc.TRANSCODE_HEIGHT_OPTIONS)
+            raise HTTPException(status_code=400,
+                                detail=f"不支持的画质：{height}（可选 {allowed}，0=原画）")
+        updates["transcode_max_height"] = height
+        parts.append(f"播放画质已设为 {'原画' if height <= 0 else f'{height}p'}")
+
+    if body.max_cache_gb is not None:
+        raw_gb = float(body.max_cache_gb)
+        if raw_gb < 0 or raw_gb > transcode_svc.MAX_CACHE_GB_LIMIT:
+            raise HTTPException(
+                status_code=400,
+                detail=f"缓存上限必须在 0 ~ {int(transcode_svc.MAX_CACHE_GB_LIMIT)} GB 之间（0 表示不限）",
+            )
+        norm_gb = transcode_svc.normalize_cache_max_gb(raw_gb, cfg)
+        updates["transcode_cache_max_gb"] = norm_gb
+        cap_label = "不限" if norm_gb <= 0 else f"{norm_gb:g} GB"
+        parts.append(f"转码缓存上限已设为 {cap_label}")
+
+    new_cfg = cfg.with_updates(**updates)
     config_path = _writable_config_path(request)
     warning = ("配置未写入：运行态缺少 config_path"
                "（请通过 main.py / main_web.py 启动）") if config_path is None \
         else _persist_config(new_cfg, config_path)
     _apply_runtime_config(request, new_cfg)
 
-    label = "原画" if height <= 0 else f"{height}p"
-    message = f"播放画质已设为 {label}"
+    if "transcode_cache_max_gb" in updates and updates["transcode_cache_max_gb"] > 0:
+        from app.api.routes import transcode as transcode_routes
+        prune_res = transcode_svc.prune_cache(
+            new_cfg,
+            active_file_ids=transcode_routes.active_transcode_file_ids(),
+        )
+        if prune_res.get("removed_files"):
+            transcode_routes.clear_all_stream_cache()
+            freed_mb = prune_res["freed_bytes"] / (1024 * 1024)
+            parts.append(f"已自动清理 {prune_res['removed_files']} 个旧缓存（释放 {freed_mb:.1f} MB）")
+
+    message = "；".join(parts)
     if warning:
         message += f"；{warning}"
     return schemas.StatusResponse(success=True, message=message)
+
+
+@router.post("/clear-transcode-cache", response_model=schemas.StatusResponse)
+def clear_transcode_cache(request: Request):
+    """清空所有非活跃转码缓存（下次播放需要转码的视频时按需重新生成）。"""
+    cfg = _cfg(request)
+    if cfg is None:
+        raise HTTPException(status_code=500, detail="配置不可用")
+    from app.api.routes import transcode as transcode_routes
+    try:
+        res = transcode_svc.clear_all_cache(
+            cfg,
+            active_file_ids=transcode_routes.active_transcode_file_ids(),
+        )
+        transcode_routes.clear_all_stream_cache()
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"清空转码缓存失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
+    freed_mb = res["freed_bytes"] / (1024 * 1024)
+    msg = f"已清理 {res['removed_files']} 个转码缓存（释放 {freed_mb:.1f} MB）"
+    if res["skipped_active"]:
+        msg += f"，跳过 {res['skipped_active']} 个转码中的文件"
+    return schemas.StatusResponse(success=True, message=msg)
 
 
 @router.post("/clear-thumbnail-cache", response_model=schemas.StatusResponse)

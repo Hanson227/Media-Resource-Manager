@@ -99,9 +99,11 @@ class AppConfig:
 
     # ========== 扫描 ==========
     media_extensions: FrozenSet[str] = field(default_factory=lambda: frozenset({
-        '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif',
+        '.jpg', '.jpeg', '.jfif', '.png', '.gif', '.bmp', '.webp', '.avif',
+        '.tiff', '.tif', '.ico', '.jp2',
         '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v',
-        '.mpg', '.mpeg', '.3gp', '.ts', '.heic', '.heif',
+        '.mpg', '.mpeg', '.3gp', '.ts', '.mts', '.m2ts', '.rmvb', '.vob', '.ogv', '.asf',
+        '.heic', '.heif',
         '.cr2', '.nef', '.arw', '.dng', '.orf', '.rw2', '.pef', '.raf', '.3fr', '.x3f',
     }))
     """参与索引的媒体文件扩展名集合。"""
@@ -247,6 +249,9 @@ class AppConfig:
     只降不升：源视频低于目标高度时保持原尺寸。该值参与转码缓存 key，
     切换画质会生成一份新的缓存，旧画质的缓存仍保留可回看。
     """
+
+    transcode_cache_max_gb: float = 5.0
+    """转码缓存最大容量（GB）；0 表示不限。超过上限时按 LRU 自动淘汰最旧缓存。"""
 
     # ========== SMB 共享 ==========
     smb_share_name_prefix: str = "Media_"

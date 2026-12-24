@@ -378,6 +378,23 @@ def detect_letter_change(root_path, *, volumes: Optional[Sequence[Path]] = None,
     }
 
 
+def _iter_thumbnail_metas(cache_dir: Path):
+    """遍历缓存目录根下（旧平铺）及 256 分桶子目录下的 `.meta` sidecar 文件。"""
+    for meta_file in cache_dir.glob("*.meta"):
+        if meta_file.is_file():
+            yield meta_file
+    for entry in cache_dir.iterdir():
+        name = entry.name
+        if (
+            entry.is_dir()
+            and len(name) == 2
+            and all(ch in "0123456789abcdefABCDEF" for ch in name)
+        ):
+            for meta_file in entry.glob("*.meta"):
+                if meta_file.is_file():
+                    yield meta_file
+
+
 def rewrite_thumbnail_meta(cache_dir, old_prefix, new_prefix) -> int:
     """改写缩略图缓存 `.meta` 里的 source_path 前缀，返回改写条数。
 
@@ -398,7 +415,7 @@ def rewrite_thumbnail_meta(cache_dir, old_prefix, new_prefix) -> int:
     import json
 
     changed = 0
-    for meta_file in cache_dir.glob("*.meta"):
+    for meta_file in _iter_thumbnail_metas(cache_dir):
         try:
             raw = meta_file.read_text(encoding="utf-8")
             meta = json.loads(raw)
@@ -453,7 +470,7 @@ def plan_remap(old_prefix, new_prefix, *, include_whitelist: bool = False,
         # 会在目标位置看到刚刚改过去的同一批记录，那属于"已经改好了"，
         # 不能反过来判成冲突（否则改库天然不可重入，重试必炸）。
         migrating = sum(int(counts.get(name, 0))
-                        for name in ("library_roots", "units", "files")) > 0
+                        for name in ("library_roots", "units", "files", "folder_rules")) > 0
         conflicts = q.find_path_conflicts(session, old_norm, new_norm) if migrating else []
     if not include_whitelist:
         counts["whitelist"] = 0
@@ -464,7 +481,7 @@ def plan_remap(old_prefix, new_prefix, *, include_whitelist: bool = False,
         if cache_dir.is_dir():
             old_key = _norm(old_norm)
             import json
-            for meta_file in cache_dir.glob("*.meta"):
+            for meta_file in _iter_thumbnail_metas(cache_dir):
                 try:
                     meta = json.loads(meta_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):

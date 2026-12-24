@@ -104,18 +104,34 @@ class ThumbnailGenerator:
                 self._cv2 = False
         return self._cv2
 
-    def get_thumbnail_path(self, file_id: int, cache_dir: Path) -> Path:
-        """根据文件 ID 预测缩略图缓存路径（不生成）。cache_dir 为最终存放目录。"""
+    @staticmethod
+    def shard_subdir(file_id: int) -> str:
+        """按 file_id 返回 256 分桶子目录名（'00'..'ff'），防止单目录文件数膨胀。"""
+        return f"{abs(int(file_id)) % 256:02x}"
+
+    def get_legacy_thumbnail_path(self, file_id: int, cache_dir: Path) -> Path:
+        """返回旧版平铺缩略图路径（仅用于向后兼容读取与成对清理）。"""
         return cache_dir / THUMBNAIL_FILENAME_TEMPLATE.format(file_id=file_id, fmt=self._format)
 
+    def get_thumbnail_path(self, file_id: int, cache_dir: Path) -> Path:
+        """根据文件 ID 计算分桶后的缩略图缓存路径（cache_dir/{shard}/{file_id}_thumb.{fmt}）。"""
+        return (
+            cache_dir
+            / self.shard_subdir(file_id)
+            / THUMBNAIL_FILENAME_TEMPLATE.format(file_id=file_id, fmt=self._format)
+        )
+
     def exists(self, file_id: int, cache_dir: Path) -> bool:
-        """检查缩略图缓存是否已存在。
+        """检查缩略图缓存是否已存在（优先分桶路径，回退旧平铺路径）。
 
         注意：只能回答"有没有"，不能回答"是不是这个文件的"。缓存以 file_id
         命名而 file_id 会被复用（重置数据库、删除最大 id 后重扫），要判断归属
         请用 `valid_cache_path()` / `is_cache_valid()`。
         """
-        return self.get_thumbnail_path(file_id, cache_dir).is_file()
+        return (
+            self.get_thumbnail_path(file_id, cache_dir).is_file()
+            or self.get_legacy_thumbnail_path(file_id, cache_dir).is_file()
+        )
 
     @staticmethod
     def _normalize_preferred_ms(preferred_ms: Optional[int]) -> Optional[int]:
@@ -141,15 +157,18 @@ class ThumbnailGenerator:
         """
         if source_path is None:
             return None
-        path = self.get_thumbnail_path(file_id, cache_dir)
         norm_pref = self._normalize_preferred_ms(preferred_ms)
-        if path.is_file() and self.is_cache_valid(
-            path, source_path,
-            expected_max_size=self._max_size,
-            expected_quality=self._quality,
-            expected_preferred_ms=norm_pref,
+        for path in (
+            self.get_thumbnail_path(file_id, cache_dir),
+            self.get_legacy_thumbnail_path(file_id, cache_dir),
         ):
-            return path
+            if path.is_file() and self.is_cache_valid(
+                path, source_path,
+                expected_max_size=self._max_size,
+                expected_quality=self._quality,
+                expected_preferred_ms=norm_pref,
+            ):
+                return path
         return None
 
     def generate(self, source_path: Path, cache_dir: Path,

@@ -185,13 +185,16 @@ GET /api/units
       "file_count": 8,
       "total_size": 2457600,
       "is_manual": false,
+      "is_loose": false,
       "is_starred": false,
       "status": "active",
       "library_root_id": 1,
       "library_root_name": "Media",
       "cover_file_id": 101,
       "created_at": "2026-01-01T10:00:00",
-      "content_modified_at": "2025-12-30T18:22:31"
+      "content_modified_at": "2025-12-30T18:22:31",
+      "relative_dir": "2025-01-01",
+      "rule_type": null
     }
   ]
 }
@@ -208,6 +211,25 @@ GET /api/units
 GET /api/units/{unit_id}
 ```
 
+#### 获取多级分类树
+
+```
+GET /api/units/tree
+```
+
+返回按根目录组织、已自动折叠单链套娃中间目录的多级分类树（`roots[].categories` / `roots[].units`）。
+`GET /api/units` 的每个单元项及 `/api/units/tree` 的根节点/分类节点/单元项均包含 `volume_present`（bool，所在磁盘当前是否在线，离线时仍可浏览已有缩略图）。
+
+#### 人工目录识别规则
+
+```
+GET    /api/units/folder-rules
+POST   /api/units/folder-rules   { "path": "...", "rule_type": "force_unit" | "force_container", "note": null }
+DELETE /api/units/folder-rules   { "path": "..." }
+```
+
+`POST`/`DELETE` 与扫描/查重共享互斥门，写入规则后自动重扫所属根目录并立即生效。
+
 #### 获取单元内文件列表
 
 ```
@@ -221,12 +243,17 @@ GET /api/units/{unit_id}/files
   "unit_id": 1,
   "unit_name": "片段A",
   "file_count": 8,
+  "sub_dirs": [
+    { "key": "", "label": "本目录", "count": 2 },
+    { "key": "P", "label": "P", "count": 6 }
+  ],
   "files": [
     {
       "id": 101,
       "filename": "照片01.jpg",
       "media_type": "image",
-      "size_bytes": 524288
+      "size_bytes": 524288,
+      "sub_dir": "P"
     }
   ]
 }
@@ -1217,18 +1244,24 @@ POST /api/settings/clear-thumbnail-cache
 清空当前缩略图缓存（下次浏览按需重新生成）。
 
 ```
-POST /api/settings/transcode      {"max_height": 1080}
+POST /api/settings/transcode      {"max_height": 1080, "max_cache_gb": 5}
 ```
 
-设置 Web 播放转码的画质（最大高度）。允许值：`0`（原画）/`480`/`720`/`1080`（默认）/
-`1440`/`2160`；只降不升。只写 `config.json` 并热更新运行态，正在跑的任务不受影响；
-缓存 key 带画质，切换后旧画质缓存保留。返回：
+设置 Web 播放转码画质（`max_height`）与/或转码缓存自动容量上限（`max_cache_gb`，单位 GB，`0` 表示不限，最大 `500`）。允许画质：`0`（原画）/`480`/`720`/`1080`（默认）/ `1440`/`2160`；只降不升。两者均可单独传入；若调小 `max_cache_gb`（`>0`）会立即按 LRU（最久未访问）触发一次淘汰。只写 `config.json` 并热更新运行态，正在跑的任务不受影响。返回：
 
 ```json
 {"success": true, "message": "播放画质已设为 1080p"}
 ```
 
 非法值返回 `400`。
+
+```
+POST /api/settings/clear-transcode-cache
+```
+
+一键清空所有非活跃转码缓存（跳过正在转码中的文件），返回删除数与释放字节提示。
+
+`GET /api/settings` 同步返回 `transcode_cache_dir`、`transcode_cache_files`、`transcode_cache_bytes`、`transcode_cache_max_gb`、`transcode_cache_gb_options`。
 
 ### 3.10 视频按需转码（Web 播放）
 
