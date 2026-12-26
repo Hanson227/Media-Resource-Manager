@@ -855,17 +855,15 @@ const UnitFilesPage = {
         {{ ptrText }}
       </div>
       <div v-if="loading" class="loading-dots" style="padding-top:40px"><span></span><span></span><span></span></div>
-      <template v-else-if="files.length === 0">
-        <div class="empty-state">
-          <span class="mdi mdi-file-image-outline"></span>
-          <p>该单元暂无媒体文件</p>
-        </div>
-      </template>
       <template v-else>
         <div class="feed-header">
           <h2>{{ unitName }}</h2>
           <div class="feed-header-actions">
-            <span class="count">{{ filteredFiles.length }} / {{ files.length }} 个文件</span>
+            <span v-if="files.length" class="count">{{ filteredFiles.length }} / {{ files.length }} 个文件</span>
+            <button type="button" class="sort-btn upload-btn" :disabled="uploading" @click="openUploadPicker">
+              <span class="mdi" :class="uploading ? 'mdi-loading mdi-spin' : 'mdi-upload'"></span>
+              {{ uploading ? '上传中…' : '上传文件' }}
+            </button>
             <button class="sort-btn" :class="{ active: selectMode }" @click="toggleSelectMode">
               <span class="mdi" :class="selectMode ? 'mdi-close' : 'mdi-checkbox-multiple-marked-outline'"></span> {{ selectMode ? '取消' : '管理' }}
             </button>
@@ -877,6 +875,15 @@ const UnitFilesPage = {
             </button>
           </div>
         </div>
+        <input ref="uploadInput" class="upload-input" type="file" multiple hidden
+          accept="image/*,video/*,.heic,.heif,.cr2,.nef,.arw,.dng,.orf,.rw2,.pef,.raf,.3fr,.x3f"
+          @change="uploadFiles">
+        <p v-if="uploadNotice" class="upload-result" role="status">{{ uploadNotice }}</p>
+        <div v-if="files.length === 0" class="empty-state">
+          <span class="mdi mdi-file-image-outline"></span>
+          <p>该单元暂无媒体文件</p>
+        </div>
+        <template v-else>
         <div class="search-bar" v-if="files.length > 0">
           <span class="mdi mdi-magnify"></span>
           <input v-model="searchQuery" type="text" placeholder="搜索文件名..." class="search-input">
@@ -944,6 +951,7 @@ const UnitFilesPage = {
             加载更多（还有 {{ sortedFiles.length - visibleFiles.length }} 个）
           </button>
         </div>
+        </template>
       </template>
 
       <!-- 多选操作栏（仅选择模式下出现）；spacer 让最后一个卡片不被浮层遮住 -->
@@ -998,6 +1006,8 @@ const UnitFilesPage = {
     selectMode: false,
     selectedIds: new Set(),
     deleting: false,
+    uploading: false,
+    uploadNotice: '',
   }},
   computed: {
     allSelected() {
@@ -1051,6 +1061,7 @@ const UnitFilesPage = {
       this.activeSubdir = null;
       this.searchQuery = '';
       this.activeTagIds = [];
+      this.uploadNotice = '';
       this.renderLimit = 120;
       this.loading = true;
       this.loadFiles(newId).catch(() => { this.files = []; }).finally(() => {
@@ -1059,6 +1070,40 @@ const UnitFilesPage = {
     },
   },
   methods: {
+    openUploadPicker() {
+      if (this.uploading || !this.$refs.uploadInput) return;
+      this.$refs.uploadInput.value = '';
+      this.$refs.uploadInput.click();
+    },
+    async uploadFiles(event) {
+      const picked = Array.from((event.target && event.target.files) || []);
+      if (!picked.length || this.uploading) return;
+      const form = new FormData();
+      picked.forEach(file => form.append('files', file, file.name));
+      form.append('sub_dir', this.activeSubdir === null ? '' : this.activeSubdir);
+      this.uploading = true;
+      this.uploadNotice = '';
+      try {
+        const id = this.$route.params.id;
+        const result = await api(this.serverUrl, '/api/units/' + id + '/files/upload', {
+          method: 'POST', body: form,
+        });
+        const failed = Array.isArray(result.failed) ? result.failed : [];
+        this.uploadNotice = '已上传 ' + (result.uploaded || 0) + ' 个文件'
+          + (failed.length ? '，失败 ' + failed.length + ' 个：'
+            + failed.map(item => item.filename + '（' + item.reason + '）').join('、') : '');
+        try {
+          await this.loadFiles(id);
+        } catch (e) {
+          this.uploadNotice += '，列表刷新失败：' + (e.message || '请求失败');
+        }
+      } catch (e) {
+        this.uploadNotice = '上传失败：' + (e.message || '请求失败');
+      } finally {
+        this.uploading = false;
+        if (event.target) event.target.value = '';
+      }
+    },
     /* ---- 文件管理：删除（移至回收站，与桌面端一致） ---- */
 
     /** 删除单个文件（移至回收站）。方法名不能带下划线前缀：
@@ -2681,10 +2726,15 @@ const DedupPage = {
       <div v-if="counts.stale > 0" class="stale-hint">
         <span class="mdi mdi-alert-outline"></span>
         <div class="stale-text">
-          有 <b>{{ counts.stale }}</b> 条结果是用<b>旧规则</b>算出来的
-          （分级口径已更新），下面的数字不可当真。
+          <template v-if="staleRecomputableCount > 0">
+            有 <b>{{ staleRecomputableCount }}</b> 条活跃单元结果是用<b>旧规则</b>算出来的，下面的数字不可当真。
+            <span v-if="staleOutsideScopeCount > 0">另有 {{ staleOutsideScopeCount }} 条涉及已排除或合并单元，当前重算不会覆盖。</span>
+          </template>
+          <template v-else>
+            有 <b>{{ counts.stale }}</b> 条旧规则结果涉及已排除或合并单元，当前重算不会覆盖。
+          </template>
         </div>
-        <button class="btn btn-primary stale-btn" :disabled="running" @click="startDedup">
+        <button v-if="staleRecomputableCount > 0" class="btn btn-primary stale-btn" :disabled="running" @click="startDedup">
           {{ running ? '重算中…' : '立即重算' }}
         </button>
       </div>
@@ -2762,7 +2812,7 @@ const DedupPage = {
   data() { return {
     loading: true, level: 'duplicate', page: 1, total: 0,
     groups: [], children: {}, expanded: {}, coverFailed: {},
-    counts: { duplicate: 0, related: 0, face_only: 0, total: 0 },
+    counts: { duplicate: 0, related: 0, face_only: 0, total: 0, stale: 0, stale_recomputable: null },
     running: false, runPhase: '', runProgress: null, runSummary: '',
     scanning: false, scanProgress: null,
     faceThreshold: 0.45, refineFaces: true,
@@ -2774,6 +2824,13 @@ const DedupPage = {
     ],
   };},
   computed: {
+    staleRecomputableCount() {
+      const value = this.counts.stale_recomputable;
+      return value == null ? Number(this.counts.stale || 0) : Number(value || 0);
+    },
+    staleOutsideScopeCount() {
+      return Math.max(0, Number(this.counts.stale || 0) - this.staleRecomputableCount);
+    },
     hasMore() { return this.groups.length < this.total; },
     allExpanded() {
       return this.groups.length > 0

@@ -2802,6 +2802,8 @@ def test_dedup_stale_marker():
 
         counts = client.get("/api/dedup/counts").json()
         check("counts 暴露 stale 数量", counts.get("stale", 0) >= 2)
+        check("counts 区分当前活跃单元可重算的 stale 数量",
+              counts.get("stale_recomputable") == 2)
         check("counts 暴露当前算法版本",
               counts.get("result_version") == DEDUP_RESULT_VERSION)
 
@@ -2824,6 +2826,26 @@ def test_dedup_stale_marker():
         rows = {r["id"]: r for r in
                 client.get("/api/dedup/results?per_page=100").json()["results"]}
         check("按新版本重算后不再是旧结论", rows[old_id]["stale"] is False)
+
+        with DatabaseManager.session() as session:
+            q.mark_unit_excluded(session, uid_c)
+        scoped_counts = client.get("/api/dedup/counts").json()
+        check("排除单元相关旧结果仍可查阅但不计入当前可重算数",
+              scoped_counts.get("stale") == 1
+              and scoped_counts.get("stale_recomputable") == 0)
+
+        from PySide6.QtWidgets import QApplication
+        from app.ui.dedup.workspace import DedupWorkspaceWidget
+        app = QApplication.instance() or QApplication([])
+        workspace = DedupWorkspaceWidget(AppConfig())
+        try:
+            check("仅剩范围外旧结果时隐藏立即重算按钮",
+                  workspace._recompute_btn.isHidden())
+            check("桌面提示说明范围外旧结果不会被当前重算覆盖",
+                  "当前重算不会覆盖" in workspace._stale_label.text())
+        finally:
+            workspace.stop_workers()
+            workspace.deleteLater()
     finally:
         import shutil
         with DatabaseManager.session() as session:
@@ -7948,6 +7970,149 @@ def test_api_detail_endpoints():
     check("T31: DELETE 不存在文件 404", resp.status_code == 404)
 
 
+def test_unit_file_upload_api():
+    """回归：Web 单元页多文件上传、子目录目标与冲突/路径校验。"""
+    section("测试: 单元文件上传 API")
+    import shutil
+    from app.api.server import create_app
+
+    tmp = Path(tempfile.mkdtemp(prefix="unit_upload_api_"))
+    root_id = None
+    try:
+        unit_path = tmp / "UploadUnit"
+        subdir = unit_path / "SubFolder"
+        subdir.mkdir(parents=True)
+        existing_path = unit_path / "existing.jpg"
+        existing_bytes = b"original-file-content"
+        existing_path.write_bytes(existing_bytes)
+
+        with DatabaseManager.session() as session:
+            root = q.add_library_root(session, str(tmp))
+            root_id = root.id
+            unit = q.create_unit(
+                session, str(unit_path), "UploadUnit", root.id,
+                file_count=1, total_size=len(existing_bytes),
+            )
+            unit_id = unit.id
+            q.insert_media_file(
+                session, path=str(existing_path), filename=existing_path.name,
+                extension=".jpg", media_type="image",
+                size_bytes=len(existing_bytes), resource_unit_id=unit_id,
+            )
+
+        client = TestClient(create_app(AppConfig()))
+        response = client.post(
+            f"/api/units/{unit_id}/files/upload",
+            files=[
+                ("files", ("new-root.jpg", b"new-root-content", "image/jpeg")),
+                ("files", ("existing.jpg", b"replacement-must-not-win", "image/jpeg")),
+            ],
+        )
+        check("多文件上传请求返回 200", response.status_code == 200)
+        result = response.json() if response.status_code == 200 else {}
+        check("批量请求报告 1 个成功", result.get("uploaded") == 1)
+        failed = result.get("failed", [])
+        check("同名文件逐项报告冲突", any(
+            item.get("filename") == "existing.jpg" for item in failed
+        ))
+        check("重名冲突不覆盖磁盘原文件", existing_path.read_bytes() == existing_bytes)
+        check("根目录新文件已写入", (unit_path / "new-root.jpg").read_bytes() == b"new-root-content")
+
+        sub_response = client.post(
+            f"/api/units/{unit_id}/files/upload",
+            data={"sub_dir": "SubFolder"},
+            files=[("files", ("nested.png", b"nested-content", "image/png"))],
+        )
+        check("选中子目录上传成功", sub_response.status_code == 200
+              and sub_response.json().get("uploaded") == 1)
+        check("新文件写入选中子目录",
+              (subdir / "nested.png").read_bytes() == b"nested-content")
+
+        unsupported = client.post(
+            f"/api/units/{unit_id}/files/upload",
+            files=[("files", ("notes.txt", b"not media", "text/plain"))],
+        )
+        unsupported_data = unsupported.json() if unsupported.status_code == 200 else {}
+        check("不支持的扩展名被逐项拒绝",
+              unsupported.status_code == 200
+              and unsupported_data.get("uploaded") == 0
+              and any(x.get("filename") == "notes.txt"
+                      for x in unsupported_data.get("failed", [])))
+        check("不支持的文件没有写入", not (unit_path / "notes.txt").exists())
+
+        invalid_name = client.post(
+            f"/api/units/{unit_id}/files/upload",
+            files=[("files", ("stream:secret.jpg", b"not-a-valid-name", "image/jpeg"))],
+        )
+        invalid_name_data = invalid_name.json() if invalid_name.status_code == 200 else {}
+        check("含冒号的文件名被拒绝", invalid_name.status_code == 200
+              and invalid_name_data.get("uploaded") == 0
+              and bool(invalid_name_data.get("failed")))
+
+        from unittest.mock import patch
+        original_path_open = Path.open
+        failed_temp_read = {"injected": False}
+
+        def fail_first_staged_read(path, mode="r", *args, **kwargs):
+            if (not failed_temp_read["injected"]
+                    and path.name.startswith(".media-upload-") and mode == "rb"):
+                failed_temp_read["injected"] = True
+                raise OSError("模拟暂存文件读取失败")
+            return original_path_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", fail_first_staged_read):
+            read_failure = client.post(
+                f"/api/units/{unit_id}/files/upload",
+                files=[
+                    ("files", ("read-fails.jpg", b"temporary-read-failure", "image/jpeg")),
+                    ("files", ("after-read-failure.jpg", b"next-file-succeeds", "image/jpeg")),
+                ],
+            )
+        read_failure_data = read_failure.json() if read_failure.status_code == 200 else {}
+        check("单文件暂存读取失败不会中断后续上传",
+              read_failure.status_code == 200
+              and read_failure_data.get("uploaded") == 1
+              and (unit_path / "after-read-failure.jpg").is_file())
+        check("写入失败项被逐项报告且不留下残缺文件",
+              any(item.get("filename") == "read-fails.jpg"
+                  for item in read_failure_data.get("failed", []))
+              and not (unit_path / "read-fails.jpg").exists())
+
+        traversal = client.post(
+            f"/api/units/{unit_id}/files/upload",
+            data={"sub_dir": "../outside"},
+            files=[("files", ("escape.jpg", b"must-stay-out", "image/jpeg"))],
+        )
+        traversal_data = traversal.json() if traversal.status_code == 200 else {}
+        check("越界子目录被拒绝",
+              traversal.status_code >= 400
+              or (traversal_data.get("uploaded") == 0
+                  and bool(traversal_data.get("failed"))))
+        check("越界文件没有写到单元外", not (tmp / "outside" / "escape.jpg").exists())
+
+        list_response = client.get(f"/api/units/{unit_id}/files")
+        listed = list_response.json() if list_response.status_code == 200 else {}
+        uploaded_rows = listed.get("files", [])
+        check("单元文件列表包含新文件和子目录文件", {
+            row.get("filename") for row in uploaded_rows
+        } >= {"existing.jpg", "new-root.jpg", "nested.png"})
+        nested_row = next((row for row in uploaded_rows
+                           if row.get("filename") == "nested.png"), {})
+        check("列表返回的子目录路径正确", nested_row.get("sub_dir") == "SubFolder")
+        detail_response = client.get(f"/api/units/{unit_id}")
+        detail = detail_response.json() if detail_response.status_code == 200 else {}
+        expected_size = (len(existing_bytes) + len(b"new-root-content")
+                         + len(b"nested-content"))
+        expected_size += len(b"next-file-succeeds")
+        check("单元文件数与大小统计更新", detail.get("file_count") == 4
+              and detail.get("total_size") == expected_size)
+    finally:
+        if root_id is not None:
+            with DatabaseManager.session() as session:
+                q.remove_library_root(session, root_id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_convert_batch():
     """测试 32: HEIC 批量转换 — convert_batch 路径覆盖。"""
     section("测试 32: HEIC 批量转换")
@@ -10594,6 +10759,7 @@ def main():
         test_mapped_files_unit_filter()
         test_api_messages_endpoints()
         test_api_detail_endpoints()
+        test_unit_file_upload_api()
         test_convert_batch()
         test_api_features_and_library_endpoints()
         test_library_root_unit_counts_are_batched()

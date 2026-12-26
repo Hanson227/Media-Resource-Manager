@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Any
 
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.db.models import (
     MediaLibraryRoot, ResourceUnit, MediaFile, FaceVector,
@@ -1222,7 +1222,8 @@ def count_dedup_results_by_level(session: Session) -> dict[str, int]:
     """按命中等级 / 证据来源统计未处置结果数量（供客户端分组显示）。
 
     返回:
-        {"duplicate": N, "related": M, "face_only": K, "total": N+M+K}
+        {"duplicate": N, "related": M, "face_only": K, "total": N+M+K,
+         "stale": S, "stale_recomputable": R, "result_version": V}
         - related：有文件级证据的"疑似相关"
         - face_only：只有人脸线索的"同演员"（match_level 同样是 related，
           因此早期只按 level 分栏的客户端会看到 380 条 0% 噪音）
@@ -1247,15 +1248,30 @@ def count_dedup_results_by_level(session: Session) -> dict[str, int]:
             counts["related"] += int(n)
     counts["total"] = counts["duplicate"] + counts["related"] + counts["face_only"]
     # 旧规则结论的数量（口径必须与列表项的 stale 标记完全一致，否则角标与卡片对不上）
+    stale_filter = or_(
+        DedupResult.computed_version < DEDUP_RESULT_VERSION,
+        DedupResult.match_count > func.min(DedupResult.total_files_a,
+                                          DedupResult.total_files_b),
+    )
     counts["stale"] = int(
         session.query(func.count(DedupResult.id))
+        .filter(DedupResult.is_resolved == False, stale_filter)  # noqa: E712
+        .scalar() or 0
+    )
+
+    # 查重只比较活跃单元。合并/排除后保留的旧结果仍可供用户查阅，
+    # 但当前重算不会触及它们，不能继续显示一个无法完成的「立即重算」入口。
+    active_a = aliased(ResourceUnit)
+    active_b = aliased(ResourceUnit)
+    counts["stale_recomputable"] = int(
+        session.query(func.count(DedupResult.id))
+        .join(active_a, active_a.id == DedupResult.unit_a_id)
+        .join(active_b, active_b.id == DedupResult.unit_b_id)
         .filter(
             DedupResult.is_resolved == False,  # noqa: E712
-            or_(
-                DedupResult.computed_version < DEDUP_RESULT_VERSION,
-                DedupResult.match_count > func.min(DedupResult.total_files_a,
-                                                  DedupResult.total_files_b),
-            ),
+            active_a.status == UnitStatus.ACTIVE.value,
+            active_b.status == UnitStatus.ACTIVE.value,
+            stale_filter,
         )
         .scalar() or 0
     )

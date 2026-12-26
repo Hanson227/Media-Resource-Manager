@@ -1453,6 +1453,31 @@ def test_lite_api():
               any(r["path"] == str(root_dir)
                   for r in client.get("/api/library/roots").json()["roots"]))
 
+        upload_unit_path = root_dir / "单元1"
+        upload_subdir = upload_unit_path / "UploadSubdir"
+        upload_subdir.mkdir(parents=True, exist_ok=True)
+        with DatabaseManager.session() as session:
+            root_row = q.get_root_by_path(session, str(root_dir))
+            upload_unit = q.create_unit(
+                session, str(upload_unit_path), upload_unit_path.name, root_row.id,
+                file_count=0, total_size=0,
+            )
+            upload_unit_id = upload_unit.id
+        uploaded = client.post(
+            f"/api/units/{upload_unit_id}/files/upload",
+            data={"sub_dir": "UploadSubdir"},
+            files=[("files", ("portable-upload.jpg", b"portable-upload", "image/jpeg"))],
+        )
+        listed_uploads = client.get(f"/api/units/{upload_unit_id}/files")
+        check("便携版可通过共享 API 上传到单元子目录",
+              uploaded.status_code == 200
+              and uploaded.json().get("uploaded") == 1
+              and (upload_subdir / "portable-upload.jpg").read_bytes() == b"portable-upload")
+        check("便携版上传后立即出现在文件列表",
+              listed_uploads.status_code == 200
+              and any(item.get("filename") == "portable-upload.jpg"
+                      for item in listed_uploads.json().get("files", [])))
+
         settings = client.get("/api/settings").json()
         check("设置端点透出数据库路径", settings["db_path"] == str(db_path))
         check("设置端点透出缓存目录", settings["thumbnail_cache_dir"] == str(tmp / "th"))

@@ -259,6 +259,34 @@ GET /api/units/{unit_id}/files
 }
 ```
 
+#### 上传媒体文件到单元
+
+```
+POST /api/units/{unit_id}/files/upload
+Content-Type: multipart/form-data
+```
+
+表单字段：
+
+| 字段 | 类型 | 说明 |
+|--------|------|------|
+| `files` | File[] | 可重复的媒体文件字段，仅接受当前配置允许的图片和视频扩展名 |
+| `sub_dir` | str | 相对单元目录的现有子目录路径；空字符串表示单元根目录 |
+
+上传不会覆盖已有文件。每个文件独立返回处理结果，成功项立即加入媒体库，冲突或写入失败项保留在 `failed` 中：
+
+```json
+{
+  "success": true,
+  "uploaded": 2,
+  "failed": [
+    { "filename": "已有文件.jpg", "reason": "同名文件已存在，未覆盖" }
+  ]
+}
+```
+
+无效单元返回 `404`，无效或越界子目录返回 `400`，单元不可用或扫描/查重/转换任务占用时返回 `409`。
+
 #### 删除资源单元（文件夹）
 
 ```
@@ -422,7 +450,7 @@ GET /api/dedup/counts
 
 ```json
 {"duplicate": 2, "related": 4, "face_only": 57, "total": 63,
- "stale": 380, "result_version": 2}
+ "stale": 380, "stale_recomputable": 358, "result_version": 2}
 ```
 
 | 键 | 含义 |
@@ -431,12 +459,13 @@ GET /api/dedup/counts
 | `related` | 有文件重叠的疑似相关 |
 | `face_only` | 只有人脸线索的同演员（杰卡德恒为 0） |
 | `stale` | **旧规则算出的结论**条数（升级后还没重跑查重） |
+| `stale_recomputable` | 两侧单元都仍为 `active`、可由当前全量查重重算的旧结果数 |
 | `result_version` | 当前分级算法版本（与列表项的 `computed_version` 对应） |
 | `total` | 前三者之和 |
 
-> `stale > 0` 时客户端**必须**显式提示"需要重新查重"：升级只做分类搬迁，
-> 重算需要跑一次比对。实测踩到：旧行 `match_count=46` 配 33 个文件的单元，
-> 界面把它渲染成"46/33 个文件重叠"，用户以为界面递归/坏掉了。
+> `stale_recomputable > 0` 时客户端提供「立即重算」：升级只做分类搬迁，重算需要跑一次比对。
+> `stale > stale_recomputable` 的部分涉及已排除或合并单元，当前重算不会覆盖，客户端应说明原因且不显示无效重算入口。
+> 实测踩到：旧行 `match_count=46` 配 33 个文件的单元，界面把它渲染成"46/33 个文件重叠"，用户以为界面递归/坏掉了。
 
 #### 按来源单元分组（列表页二级分组的父级）
 
@@ -1514,7 +1543,7 @@ struct MediaApi {
 | **删除是破坏性操作** | `DELETE /api/files/{id}`、`/api/files/batch-delete`、`DELETE /api/units/{id}` 默认 `mode=trash`：文件进入**系统回收站**，可人工恢复；`mode=record` 才只删库记录 | 客户端务必二次确认；需要"只出库不删盘"时显式传 `mode=record` |
 | **查重结果分级** | 未处置结果分 `duplicate` / `related` 两级，`related` 又分 `evidence=file`（有文件重叠）与 `evidence=face`（只有人脸线索，杰卡德恒为 0） | 用 `level` + `evidence` 分别取，用 `/api/dedup/counts` 的 `duplicate/related/face_only` 显示三个角标；不要只按 `level` 取，否则 0% 的同演员线索会淹没真正重叠的几条 |
 | **查重结果分组** | 同一左侧单元可能有几十条结果 | `GET /api/dedup/groups` 按来源单元折叠，展开时用 `unit_a_id` 取子项（`pair_count` 之和等于对应 `total`） |
-| **升级后的旧结论** | 分级规则变化不会自动重算已有结果；`computed_version` 落后的行（或 `match_count` 超过单元文件数的旧口径残留）都是旧结论 | 看 `counts.stale` 与列表项 `stale`，**提示用户重跑查重**而不是渲染旧数字；`stale` 行不要展示重叠比例 |
+| **升级后的旧结论** | 分级规则变化不会自动重算已有结果；`computed_version` 落后的行（或 `match_count` 超过单元文件数的旧口径残留）都是旧结论 | 看 `counts.stale` 与列表项 `stale`；仅当 `stale_recomputable > 0` 时提供重算入口，范围外结果说明涉及已排除/合并单元；`stale` 行不要展示重叠比例 |
 | **人脸线索的准确率** | 视频人脸是"定间隔多帧"抽出来的，旧库数据是"只取中间一帧"扫的，`source_ms` 为空 | `GET /api/dedup/face-scan/status` 看 `videos_pending`，用 `POST /api/dedup/face-scan` 重扫（`candidates` 快、`all` 全），完成后结果才有"多帧吻合"证据 |
 
 ### 推荐的 API 轮询策略

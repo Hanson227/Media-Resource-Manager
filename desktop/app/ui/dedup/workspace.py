@@ -430,10 +430,26 @@ class DedupWorkspaceWidget(QWidget):
         self._tab_btns["face"].setText(f"同演员线索 ({counts.get('face_only', 0)})")
 
         stale_n = int(counts.get("stale", 0))
+        recomputable_stale_n = int(counts.get("stale_recomputable", stale_n))
+        outside_scope_n = max(0, stale_n - recomputable_stale_n)
         if stale_n > 0:
-            self._stale_label.setText(
-                f"有 {stale_n} 条未处置结果由旧规则计算，为避免误导已隐藏旧数字。"
-            )
+            if recomputable_stale_n > 0:
+                message = (
+                    f"有 {recomputable_stale_n} 条活跃单元结果由旧规则计算，"
+                    "为避免误导已隐藏旧数字。"
+                )
+                if outside_scope_n:
+                    message += (
+                        f"另有 {outside_scope_n} 条涉及已排除或合并单元，"
+                        "当前重算不会覆盖。"
+                    )
+            else:
+                message = (
+                    f"有 {outside_scope_n} 条旧规则结果涉及已排除或合并单元，"
+                    "当前重算不会覆盖。"
+                )
+            self._stale_label.setText(message)
+            self._recompute_btn.setVisible(recomputable_stale_n > 0)
             self._stale_banner.show()
         else:
             self._stale_banner.hide()

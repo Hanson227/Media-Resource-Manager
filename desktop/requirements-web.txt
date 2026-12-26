@@ -25,6 +25,7 @@ SQLAlchemy>=2.0.0
 # HTTP API 服务
 fastapi>=0.100.0
 uvicorn>=0.22.0
+python-multipart>=0.0.6
 
 # 文件系统监控（app/core/watcher.py 依赖；实时监视开关在设置里）
 watchdog>=3.0.0

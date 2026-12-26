@@ -14,17 +14,21 @@
 """
 
 import logging
+import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import BinaryIO, Optional, Sequence
 
 from app.db.engine import DatabaseManager
 from app.db import queries as q
+from app.services.dedup_gate import acquire_dedup_gate, release_dedup_gate
 from app.services import file_ops
-from app.utils.constants import ExcludeReason, FolderRuleType
+from app.utils.constants import ExcludeReason, FolderRuleType, UnitStatus
 from app.utils.file_helpers import normalize_path
-from app.utils.media_types import is_media_file
+from app.utils.media_types import get_all_media_extensions, get_media_type, is_media_file
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +36,7 @@ __all__ = [
     "UnitActionResult", "merge_units", "split_unit", "mark_manual_unit",
     "unmark_manual_unit", "exclude_unit", "restore_excluded_unit",
     "set_cover", "clear_cover", "rename_unit", "delete_unit", "delete_file",
-    "set_folder_rule", "clear_folder_rule",
+    "set_folder_rule", "clear_folder_rule", "upload_media_files",
 ]
 
 
@@ -53,6 +57,202 @@ class UnitActionResult:
 def _fail(message: str) -> UnitActionResult:
     logger.warning(f"单元操作失败: {message}")
     return UnitActionResult(ok=False, message=message)
+
+
+@dataclass(frozen=True)
+class UploadFilesResult:
+    """单元上传结果。请求级校验错误通过 status_code 返回，文件错误逐项返回。"""
+
+    status_code: int = 200
+    message: str = ""
+    uploaded: int = 0
+    failed: tuple = ()
+
+
+def _upload_target_path(unit_path: Path, root_path: Path, sub_dir: str) -> Path:
+    """解析并验证单元内上传目录，拒绝绝对路径、遍历段与越界符号链接。"""
+    try:
+        root = root_path.resolve(strict=True)
+        unit = unit_path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("单元或媒体库根目录不可访问") from exc
+    if not root.is_dir() or not unit.is_dir():
+        raise ValueError("单元或媒体库根目录不可访问")
+    try:
+        unit.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("单元目录不在所属媒体库范围内") from exc
+
+    raw = str(sub_dir or "").strip()
+    if not raw:
+        return unit
+    normalized = raw.replace("\\", "/")
+    parts = normalized.split("/")
+    if (normalized.startswith("/") or ":" in normalized
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError("子目录路径无效")
+    try:
+        target = unit.joinpath(*parts).resolve(strict=True)
+        target.relative_to(unit)
+    except (OSError, ValueError) as exc:
+        raise ValueError("子目录不存在或不在单元目录内") from exc
+    if not target.is_dir():
+        raise ValueError("子目录不存在或不在单元目录内")
+    return target
+
+
+def upload_media_files(
+    unit_id: int,
+    files: Sequence[tuple[str, BinaryIO]],
+    *,
+    sub_dir: str = "",
+    config=None,
+) -> UploadFilesResult:
+    """把媒体流写入现有单元目录并增量入库，失败项不覆盖已有文件。"""
+    if not files:
+        return UploadFilesResult(status_code=400, message="请选择要上传的媒体文件")
+
+    try:
+        with DatabaseManager.session() as session:
+            unit = q.get_unit_by_id(session, unit_id)
+            if unit is None:
+                return UploadFilesResult(status_code=404, message="单元不存在")
+            if unit.status != UnitStatus.ACTIVE.value:
+                return UploadFilesResult(status_code=409, message="单元当前不可上传")
+            root = q.get_root_by_id(session, unit.library_root_id)
+            if root is None:
+                return UploadFilesResult(status_code=409, message="单元所属媒体库不存在")
+            unit_path = Path(unit.path)
+            root_path = Path(root.path)
+            target = _upload_target_path(unit_path, root_path, sub_dir)
+            target_text = str(target)
+    except ValueError as exc:
+        return UploadFilesResult(status_code=400, message=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("准备上传目录失败: %s", exc, exc_info=True)
+        return UploadFilesResult(status_code=500, message="准备上传目录失败")
+
+    configured_extensions = getattr(config, "media_extensions", None)
+    allowed_extensions = {
+        str(ext).lower() for ext in (
+            configured_extensions if configured_extensions is not None
+            else get_all_media_extensions()
+        )
+    }
+    failures: list[dict] = []
+    staged: list[tuple[str, str, Path]] = []
+    uploaded = 0
+
+    for filename, source in files:
+        safe_name = str(filename or "").strip()
+        if (not safe_name or safe_name in (".", "..") or "/" in safe_name
+                or "\\" in safe_name or ":" in safe_name
+                or "\x00" in safe_name or len(safe_name) > 512):
+            failures.append({"filename": safe_name, "reason": "文件名无效"})
+            continue
+        extension = Path(safe_name).suffix.lower()
+        if not extension or extension not in allowed_extensions:
+            failures.append({"filename": safe_name, "reason": "仅支持当前配置中的图片和视频格式"})
+            continue
+        media_type = get_media_type(extension)
+        if media_type is None:
+            failures.append({"filename": safe_name, "reason": "不支持的媒体格式"})
+            continue
+
+        temp_path = None
+        try:
+            fd, temp_name = tempfile.mkstemp(
+                prefix=".media-upload-", suffix=".uploading", dir=target_text,
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "wb") as destination:
+                if hasattr(source, "seek"):
+                    source.seek(0)
+                shutil.copyfileobj(source, destination, length=1024 * 1024)
+            if temp_path.stat().st_size <= 0:
+                raise ValueError("空文件无法上传")
+            staged.append((safe_name, media_type.value, temp_path))
+        except Exception as exc:  # noqa: BLE001
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+            reason = str(exc) if isinstance(exc, ValueError) else "读取或暂存文件失败"
+            failures.append({"filename": safe_name, "reason": reason})
+
+    if not staged:
+        return UploadFilesResult(uploaded=0, failed=tuple(failures))
+    if not acquire_dedup_gate():
+        for _, _, temp_path in staged:
+            temp_path.unlink(missing_ok=True)
+        return UploadFilesResult(status_code=409, message="已有扫描、查重或转换任务正在运行，请稍后再试")
+
+    try:
+        for safe_name, media_type, temp_path in staged:
+            final_path = Path(target_text) / safe_name
+            path_text = str(normalize_path(final_path))
+            fd = None
+            created_final = False
+            try:
+                with DatabaseManager.session() as session:
+                    unit = q.get_unit_by_id(session, unit_id)
+                    if unit is None or unit.status != UnitStatus.ACTIVE.value:
+                        failures.append({"filename": safe_name, "reason": "单元已不可用"})
+                        continue
+                    if session.query(q.MediaFile).filter(q.MediaFile.path == path_text).first() is not None:
+                        failures.append({"filename": safe_name, "reason": "同名文件已存在，未覆盖"})
+                        continue
+                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    if hasattr(os, "O_BINARY"):
+                        flags |= os.O_BINARY
+                    fd = os.open(str(final_path), flags, 0o666)
+                    created_final = True
+                    destination = os.fdopen(fd, "wb")
+                    fd = None
+                    with destination:
+                        with temp_path.open("rb") as source:
+                            shutil.copyfileobj(source, destination, length=1024 * 1024)
+                    size_bytes = final_path.stat().st_size
+                    if size_bytes <= 0:
+                        raise ValueError("空文件无法上传")
+                    q.insert_media_file(
+                        session,
+                        path=path_text,
+                        filename=safe_name,
+                        extension=final_path.suffix.lower(),
+                        media_type=media_type,
+                        size_bytes=size_bytes,
+                        resource_unit_id=unit_id,
+                    )
+                    unit_files = q.get_files_by_unit(session, unit_id)
+                    content_modified_at = datetime.fromtimestamp(final_path.stat().st_mtime)
+                    if (unit.content_modified_at is not None
+                            and unit.content_modified_at > content_modified_at):
+                        content_modified_at = unit.content_modified_at
+                    q.update_unit_stats(
+                        session, unit_id, len(unit_files),
+                        sum(item.size_bytes or 0 for item in unit_files),
+                        content_modified_at=content_modified_at,
+                    )
+                uploaded += 1
+            except FileExistsError:
+                failures.append({"filename": safe_name, "reason": "同名文件已存在，未覆盖"})
+                if fd is not None:
+                    os.close(fd)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("上传文件失败 %s: %s", safe_name, exc, exc_info=True)
+                if fd is not None:
+                    os.close(fd)
+                failures.append({"filename": safe_name, "reason": "写入或入库失败"})
+                if created_final:
+                    try:
+                        final_path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.error("无法清理上传失败文件: %s", final_path, exc_info=True)
+            finally:
+                temp_path.unlink(missing_ok=True)
+    finally:
+        release_dedup_gate()
+
+    return UploadFilesResult(uploaded=uploaded, failed=tuple(failures))
 
 
 def merge_units(parent_id: int, child_ids: Sequence[int],

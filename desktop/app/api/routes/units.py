@@ -6,7 +6,7 @@
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 
 from app.api.schemas import (
     CategoryTreeResponse, FolderRuleDeleteRequest, FolderRuleItem,
@@ -314,6 +314,30 @@ def get_unit_files(unit_id: int):
     except Exception as e:
         logger.error(f"操作失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="内部服务器错误")
+
+
+@router.post("/{unit_id}/files/upload")
+def upload_unit_files(
+    unit_id: int,
+    request: Request,
+    files: list[UploadFile] = File(...),
+    sub_dir: str = Form(""),
+):
+    """上传媒体文件到单元根目录或其现有子目录。"""
+    cfg = getattr(request.app.state, "config", None)
+    result = unit_service.upload_media_files(
+        unit_id,
+        [(item.filename or "", item.file) for item in files],
+        sub_dir=sub_dir,
+        config=cfg,
+    )
+    if result.status_code != 200:
+        raise HTTPException(status_code=result.status_code, detail=result.message)
+    return {
+        "success": True,
+        "uploaded": result.uploaded,
+        "failed": list(result.failed),
+    }
 
 
 @router.post("/{unit_id}/split")

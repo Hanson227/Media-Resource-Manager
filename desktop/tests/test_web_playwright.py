@@ -393,6 +393,86 @@ def test_unit_files_page(page):
         check(f"文件名显示: {first_file_name}", len(first_file_name.strip()) > 0)
 
 
+def test_unit_file_upload(page):
+    """上传入口在空单元和已有单元可用，且遵循当前子目录筛选目标。"""
+    section("Web 测试: 单元文件上传")
+    import io
+    import uuid
+    from PIL import Image
+    from app.db import queries as q
+
+    def image_bytes(color):
+        output = io.BytesIO()
+        Image.new("RGB", (24, 18), color=color).save(output, format="JPEG")
+        return output.getvalue()
+
+    token = uuid.uuid4().hex[:8]
+    with DatabaseManager.session() as session:
+        roots = q.get_all_roots(session)
+        units = q.get_all_active_units(session)
+        root = roots[0] if roots else None
+        populated = next((u for u in units if q.get_files_by_unit(session, u.id)), None)
+        if root is None or populated is None:
+            check("上传测试需要现有媒体库和单元", False)
+            return
+
+        nested = Path(populated.path) / ("upload-ui-subdir-" + token)
+        nested.mkdir(parents=True, exist_ok=True)
+        seed_path = nested / "upload-ui-seed.jpg"
+        seed_bytes = image_bytes((90, 120, 150))
+        seed_path.write_bytes(seed_bytes)
+        q.insert_media_file(
+            session, path=str(seed_path), filename=seed_path.name,
+            extension=".jpg", media_type="image", size_bytes=len(seed_bytes),
+            resource_unit_id=populated.id,
+        )
+
+        empty_path = Path(root.path) / ("upload-ui-empty-" + token)
+        empty_path.mkdir(parents=True, exist_ok=True)
+        empty_unit = q.create_unit(
+            session, str(empty_path), empty_path.name, root.id,
+            is_manual=True, file_count=0, total_size=0,
+        )
+        empty_id = empty_unit.id
+        populated_id = populated.id
+
+    page.goto(f"http://127.0.0.1:{_PORT}/#/units/{empty_id}")
+    page.locator(".feed-header").wait_for(state="attached", timeout=8000)
+    check("空单元仍显示上传入口", page.get_by_role("button", name="上传文件").count() == 1)
+
+    empty_name = "upload-empty-" + token + ".jpg"
+    page.locator("input.upload-input").set_input_files({
+        "name": empty_name, "mimeType": "image/jpeg",
+        "buffer": image_bytes((20, 130, 90)),
+    })
+    page.locator(".feed-item .name", has_text=empty_name).wait_for(timeout=8000)
+    check("空单元上传后立即显示文件", page.locator(".feed-item .name", has_text=empty_name).count() == 1)
+
+    page.goto(f"http://127.0.0.1:{_PORT}/#/units/{populated_id}")
+    page.locator(".feed-header").wait_for(state="attached", timeout=8000)
+    check("已有文件单元显示上传入口", page.get_by_role("button", name="上传文件").count() == 1)
+    subdir_key = "upload-ui-subdir-" + token
+    page.locator(".subdir-chip[data-subdir='" + subdir_key + "']").click()
+    uploaded_names = ["upload-subdir-a-" + token + ".jpg", "upload-subdir-b-" + token + ".jpg"]
+    page.locator("input.upload-input").set_input_files([
+        {"name": uploaded_names[0], "mimeType": "image/jpeg", "buffer": image_bytes((190, 30, 80))},
+        {"name": uploaded_names[1], "mimeType": "image/jpeg", "buffer": image_bytes((40, 200, 100))},
+        {"name": seed_path.name, "mimeType": "image/jpeg", "buffer": image_bytes((5, 5, 5))},
+    ])
+    for name in uploaded_names:
+        page.locator(".feed-item .name", has_text=name).wait_for(timeout=8000)
+    check("多文件上传后当前子目录列表刷新",
+          all(page.locator(".feed-item .name", has_text=name).count() == 1 for name in uploaded_names))
+    check("多选文件写入当前子目录",
+          all((nested / name).is_file() for name in uploaded_names))
+    notice = page.locator(".upload-result")
+    notice.wait_for(state="visible", timeout=8000)
+    check("同名文件冲突显示在上传结果中",
+          seed_path.name in (notice.text_content() or "")
+          and "失败 1 个" in (notice.text_content() or ""))
+    check("冲突不会覆盖已有文件", seed_path.read_bytes() == seed_bytes)
+
+
 def test_file_tag_assignment(page):
     """标签勾选、取消、失败重试与刷新后的筛选应反映真实持久化状态。"""
     section("Web 测试: 文件标签分配")
@@ -2244,6 +2324,17 @@ def test_dedup_stale_banner(page):
         check("详情页标记为旧规则", "旧规则" in (page.locator(".dedup-header .score").text_content() or ""))
         check("详情页有旧规则说明块",
               page.locator(".stale-note").count() > 0)
+
+        with DatabaseManager.session() as session:
+            q.mark_unit_excluded(session, seeded["extra_uid"])
+        page.goto(f"http://127.0.0.1:{_PORT}/#/dedup")
+        page.reload()
+        page.wait_for_load_state("networkidle")
+        page.locator(".stale-hint").wait_for(state="attached", timeout=8000)
+        text = page.locator(".stale-hint").text_content() or ""
+        check("范围外旧结果说明涉及已排除/合并单元", "已排除或合并单元" in text)
+        check("范围外旧结果不再显示无法生效的立即重算按钮",
+              page.locator(".stale-btn").count() == 0)
     finally:
         import shutil
         with DatabaseManager.session() as session:
@@ -3622,6 +3713,8 @@ def main():
             test_settings_tools_sections(page)
             test_data_root_wizard(page)
             test_lite_mode_hides_dedup(page)
+
+            test_unit_file_upload(page)
 
             # 取消访问密码不锁死（会临时改动服务端 web_pin，放在最后）
             test_cancel_pin_does_not_lock_out(page)
